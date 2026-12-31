@@ -1,5 +1,9 @@
 # `hocon`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/hocon@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` **HOCON (Human-Optimized Config Object Notation)** parser, path-merging & substitution resolver, Lightbend units decoder (durations & byte sizes), and deterministic JSON/HOCON serializer.
 
 - **Zero capabilities (`caps: []`)**, **0 `unsafe`**, **0 external dependencies** (Blood `std` only).
@@ -102,6 +106,27 @@ assert hocon.parse(canonical)? == doc
 | `units.blood` | `parse_duration_ns`, `parse_duration_ms`, `parse_size_bytes`, `Value.as_duration_ns`, `as_duration_ms`, `as_bytes`, `get_duration_ns`, `get_duration_ms`, `get_bytes` |
 | `resolver.blood` | `parse`, `parse_bytes`, `parse_with`, `parse_bytes_with`, `parse_with_resolver`, `parse_bytes_with_resolver` |
 | `format.blood` | `to_json`, `to_json_pretty`, `to_json_pretty_with`, `to_hocon`, `to_hocon_with` |
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `hocon` 0.9.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`55390207722443064`), ABBA interleaving, and `5×` liveness gates. Full harness and all 108 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 102-hocon Benchmark Workload (HOCON Parsing, Path Merging, Substitutions, `+=`, and Lightbend Units)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.551 ms/call | 99.049 ms/call | **Blood 179.86× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2156 KiB | 3600 KiB | -40% |
+| **Native ELF binary** (stripped release) | 331.5 KiB | 2005.1 KiB | -83% |
+| **Release build time** (cold) | 3.3s | 13.7s | 4.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.156 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 227.6 KiB / **89.5 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 148.5 KiB / **73.4 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0` (0.95s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 179.86× faster natively** (`0.551 ms` vs `99.049 ms`) and Blood runs **100% freestanding in WASM32** (`1.156 ms`, `73.4 KiB` `Oz` gz, `0` host imports), whereas `hocon` 0.9.0 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -83% native ELF, and -40% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
