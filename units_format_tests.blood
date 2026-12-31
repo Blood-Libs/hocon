@@ -1,0 +1,113 @@
+/// Tests for Lightbend HOCON duration & byte-size parsers, type conversions, and JSON/HOCON formatters.
+namespace hocon
+
+test "duration units ns us micro ms s m h d" {
+    assert parse_duration_ns("1ns")? == 1u64
+    assert parse_duration_ns("500 nanos")? == 500u64
+    assert parse_duration_ns("2us")? == 2_000u64
+    assert parse_duration_ns("3\u{00B5}s")? == 3_000u64
+    assert parse_duration_ns("4\u{03BC}s")? == 4_000u64
+    assert parse_duration_ns("10 microseconds")? == 10_000u64
+    assert parse_duration_ns("25")? == 25_000_000u64
+    assert parse_duration_ns("25ms")? == 25_000_000u64
+    assert parse_duration_ns("2s")? == 2_000_000_000u64
+    assert parse_duration_ns("3m")? == 180_000_000_000u64
+    assert parse_duration_ns("1.5 hours")? == 5_400_000_000_000u64
+    assert parse_duration_ns("1d")? == 86_400_000_000_000u64
+    assert parse_duration_ns("1w")? == 604_800_000_000_000u64
+    assert parse_duration_ns("1mo")? == 2_592_000_000_000_000u64
+    assert parse_duration_ns("1y")? == 31_536_000_000_000_000u64
+
+    assert parse_duration_ms("1.5 hour")? == 5_400_000.0
+    assert parse_duration_ms("500")? == 500.0
+    assert parse_duration_ms("250us")? == 0.25
+
+    let bad_u: Result<u64, Error> = try { parse_duration_ns("10 parsecs")? }
+    assert bad_u is .Err(Error { kind: .InvalidUnit, .. })
+    let bad_neg: Result<u64, Error> = try { parse_duration_ns("-5s")? }
+    assert bad_neg is .Err(Error { kind: .InvalidUnit, .. })
+}
+
+test "size in bytes SI and IEC units" {
+    assert parse_size_bytes("7")? == 7u64
+    assert parse_size_bytes("8B")? == 8u64
+    assert parse_size_bytes("8 bytes")? == 8u64
+    // SI powers of 1000
+    assert parse_size_bytes("8kB")? == 8_000u64
+    assert parse_size_bytes("5MB")? == 5_000_000u64
+    assert parse_size_bytes("2GB")? == 2_000_000_000u64
+    assert parse_size_bytes("3TB")? == 3_000_000_000_000u64
+    assert parse_size_bytes("4PB")? == 4_000_000_000_000_000u64
+    assert parse_size_bytes("9 EB")? == 9_000_000_000_000_000_000u64
+    // IEC / binary powers of 1024
+    assert parse_size_bytes("1K")? == 1_024u64
+    assert parse_size_bytes("1.5KiB")? == 1_536u64
+    assert parse_size_bytes("10.5MiB")? == 11_010_048u64
+    assert parse_size_bytes("2G")? == 2_147_483_648u64
+    assert parse_size_bytes("2GiB")? == 2_147_483_648u64
+    assert parse_size_bytes("1T")? == 1_099_511_627_776u64
+    assert parse_size_bytes("1TiB")? == 1_099_511_627_776u64
+    assert parse_size_bytes("1P")? == 1_125_899_906_842_624u64
+    assert parse_size_bytes("2E")? == 2_305_843_009_213_693_952u64
+
+    let bad_s: Result<u64, Error> = try { parse_size_bytes("5unit")? }
+    assert bad_s is .Err(Error { kind: .InvalidUnit, .. })
+    let ovf: Result<u64, Error> = try { parse_size_bytes("99999999EB")? }
+    assert ovf is .Err(Error { kind: .Overflow, .. })
+}
+
+test "value automatic conversions and unit path helpers" {
+    let doc: Value = parse(r#"
+        net {
+            timeout = 250ms
+            bare_ms = 400
+            max_frame = 64KiB
+            raw_bytes = 512
+            enabled_yes = yes
+            enabled_on = on
+            disabled_no = no
+            disabled_off = off
+            str_int = "1234"
+            str_flt = "5.5"
+        }
+    "#)?
+    assert doc.get_duration_ns("net.timeout") == .Some(250_000_000u64)
+    assert doc.get_duration_ms("net.timeout") == .Some(250.0)
+    assert doc.get_duration_ns("net.bare_ms") == .Some(400_000_000u64)
+    assert doc.get_bytes("net.max_frame") == .Some(65_536u64)
+    assert doc.get_bytes("net.raw_bytes") == .Some(512u64)
+    assert doc.get_bool("net.enabled_yes") == .Some(true)
+    assert doc.get_bool("net.enabled_on") == .Some(true)
+    assert doc.get_bool("net.disabled_no") == .Some(false)
+    assert doc.get_bool("net.disabled_off") == .Some(false)
+    assert doc.get_i64("net.str_int") == .Some(1234i64)
+    assert doc.get_f64("net.str_flt") == .Some(5.5)
+    assert doc.get_str("net.raw_bytes") == .Some("512")
+}
+
+test "deterministic serializers to_json to_json_pretty to_hocon" {
+    let doc: Value = parse(r#"
+        app {
+            name = "demo\n\"v1\""
+            port = 8080
+            ratio = 0.75
+            debug = false
+            extra = null
+            tags = ["a", "b"]
+            "dotted.key" = 1
+            include = 2
+            empty_map = {}
+            empty_list = []
+        }
+    "#)?
+
+    let compact: str = to_json(doc)
+    assert compact == "{\"app\":{\"name\":\"demo\\n\\\"v1\\\"\",\"port\":8080,\"ratio\":0.75,\"debug\":false,\"extra\":null,\"tags\":[\"a\",\"b\"],\"dotted.key\":1,\"include\":2,\"empty_map\":{},\"empty_list\":[]}}"
+    assert parse(compact)? == doc
+
+    let pretty: str = to_json_pretty(doc)
+    assert parse(pretty)? == doc
+
+    let hocon_text: str = to_hocon(doc)
+    assert parse(hocon_text)? == doc
+}

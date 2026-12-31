@@ -1,0 +1,357 @@
+/// Public HOCON value model, options, path navigation, and type conversion helpers.
+namespace hocon
+
+/// Default maximum nesting depth for objects, arrays, and expressions.
+pub const MAX_DEPTH: u64 = 128u64
+
+/// Default maximum include nesting depth.
+pub const MAX_INCLUDE_DEPTH: u64 = 16u64
+
+/// Default maximum substitution resolution chain depth.
+pub const MAX_SUBST_DEPTH: u64 = 64u64
+
+/// Kind of `include` directive encountered in a HOCON document.
+@derive(Copy, Eq, std.Show)
+pub enum IncludeKind {
+    /// Bare `include "target"` (heuristic).
+    Any,
+    /// Explicit `include file("target")`.
+    File,
+    /// Explicit `include url("target")`.
+    Url,
+    /// Explicit `include classpath("target")`.
+    Classpath,
+}
+
+/// One member of a HOCON object, preserved in insertion/declaration order.
+pub struct Entry {
+    pub key: str,
+    pub value: Value,
+}
+
+/// Resolved HOCON value tree.
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Array(Vec<Value>),
+    Object(Vec<Entry>),
+}
+
+/// Options controlling HOCON parsing, limits, in-memory includes, and environment fallbacks.
+pub struct ParseOptions {
+    pub max_depth: u64 = 128u64,
+    pub max_include_depth: u64 = 16u64,
+    pub max_subst_depth: u64 = 64u64,
+    /// In-memory include sources keyed by target string (e.g. `"base.conf"`).
+    pub includes: Map<str, str>,
+    /// In-memory fallback environment variables for `${VAR}` / `${?VAR}` when absent from the document.
+    pub env: Map<str, str>,
+}
+
+/// Returns default [[ParseOptions]] with empty in-memory `includes` and `env` maps.
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions {
+        max_depth: MAX_DEPTH,
+        max_include_depth: MAX_INCLUDE_DEPTH,
+        max_subst_depth: MAX_SUBST_DEPTH,
+        includes: Map.new<str, str>(),
+        env: Map.new<str, str>(),
+    }
+}
+
+/// Options for pretty JSON and HOCON serialization.
+@derive(Copy, Eq)
+pub struct FormatOptions {
+    pub indent: u64 = 2u64,
+}
+
+/// Returns default [[FormatOptions]] (2-space indentation).
+pub fn FormatOptions.default() -> FormatOptions {
+    FormatOptions { indent: 2u64 }
+}
+
+impl std.Eq for Entry {
+    fn eq(a: Entry, b: Entry) -> bool {
+        a.key == b.key && a.value == b.value
+    }
+}
+
+impl std.Eq for Value {
+    fn eq(a: Value, b: Value) -> bool {
+        match (a, b) {
+            (.Null, .Null) => true,
+            (.Bool(x), .Bool(y)) => x == y,
+            (.Int(x), .Int(y)) => x == y,
+            (.Float(x), .Float(y)) => x == y,
+            (.Str(x), .Str(y)) => x == y,
+            (.Array(xs), .Array(ys)) => {
+                if xs.len() != ys.len() {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    if !(xs[i] == ys[i]) {
+                        return false
+                    }
+                    i = i + 1u64
+                }
+                true
+            },
+            (.Object(xs), .Object(ys)) => {
+                if xs.len() != ys.len() {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    if !(xs[i] == ys[i]) {
+                        return false
+                    }
+                    i = i + 1u64
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Parse a HOCON path expression such as `a.b.c` or `"a.b".c` into its path segments.
+pub fn parse_path(path: str) -> Vec<str> fails { Error } {
+    let bs: [u8] = path
+    let pos: u64 = trim_hspace_start(bs)
+    let end: u64 = trim_hspace_end(bs)
+    if pos >= end {
+        fail Error.new(.InvalidPath, "empty path expression")
+    }
+    let segs: Vec<str> = Vec.with_capacity<str>(4u64)
+    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let has_seg: bool = false
+    let trailing_dot: bool = false
+
+    while pos < end {
+        let b: u8 = bs[pos]
+        if b == 34u8 {
+            // Quoted path segment: `"..."` (supports JSON escapes)
+            let qres: (str, u64) = scan_quoted_string_at(bs, pos)?
+            cur.push_str(qres.0)
+            pos = qres.1
+            has_seg = true
+            trailing_dot = false
+        } else if b == 46u8 {
+            // '.' segment separator
+            if !has_seg {
+                fail err_at(bs, pos, .InvalidPath, "unexpected '.' in path expression")
+            }
+            let seg: str = cur.to_str() catch { _ => fail err_at(bs, pos, .InvalidUtf8, "invalid UTF-8 in path") }
+            segs.push(move seg)
+            cur.clear()
+            has_seg = false
+            trailing_dot = true
+            pos = pos + 1u64
+        } else {
+            if is_forbidden_unquoted(b) || (b == 47u8 && pos + 1u64 < end && bs[pos + 1u64] == 47u8) {
+                fail err_at(bs, pos, .InvalidPath, "forbidden character in unquoted path segment")
+            }
+            cur.push_byte(b)
+            has_seg = true
+            trailing_dot = false
+            pos = pos + 1u64
+        }
+    }
+
+    if trailing_dot || !has_seg {
+        fail err_at(bs, end, .InvalidPath, "path expression cannot end with '.'")
+    }
+    let last_seg: str = cur.to_str() catch { _ => fail err_at(bs, end, .InvalidUtf8, "invalid UTF-8 in path") }
+    segs.push(move last_seg)
+    segs
+}
+
+/// Borrow a direct child member of an object without cloning.
+pub fn Value.get_view(v: Value, key: str) -> Option<view Value> {
+    let .Object(entries) = v else { return .None }
+    let .Some(i) = entry_index(entries.view_of(), key) else { return .None }
+    .Some(entries[i].value)
+}
+
+/// Return a cloned copy of a direct child member of an object.
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    let .Some(child) = v.get_view(key) else { return .None }
+    .Some(child.to_owned())
+}
+
+/// Borrow an element of an array by 0-based index without cloning.
+pub fn Value.at_view(v: Value, index: u64) -> Option<view Value> {
+    let .Array(items) = v else { return .None }
+    if index >= items.len() {
+        return .None
+    }
+    .Some(items[index])
+}
+
+/// Return a cloned element of an array by 0-based index.
+pub fn Value.at(v: Value, index: u64) -> Option<Value> {
+    let .Some(item) = v.at_view(index) else { return .None }
+    .Some(item.to_owned())
+}
+
+/// Borrow a nested value by HOCON path expression (e.g. `"server.http.port"` or `"\"a.b\".c"`).
+pub fn Value.get_path_view(v: Value, path: str) -> Option<view Value> {
+    let segs: Vec<str> = parse_path(path) catch { Error { .. } => return .None }
+    get_path_segments_view(v, segs.view_of(), 0u64)
+}
+
+priv fn get_path_segments_view(v: Value, segs: [str], idx: u64) -> Option<view Value> {
+    if idx >= segs.len() {
+        return .Some(v)
+    }
+    let .Object(entries) = v else { return .None }
+    let .Some(pos) = entry_index(entries.view_of(), segs[idx]) else { return .None }
+    get_path_segments_view(entries[pos].value, segs, idx + 1u64)
+}
+
+/// Return a cloned nested value by HOCON path expression.
+pub fn Value.get_path(v: Value, path: str) -> Option<Value> {
+    let .Some(found) = v.get_path_view(path) else { return .None }
+    .Some(found.to_owned())
+}
+
+/// Convert a [[Value]] to `str` using HOCON automatic conversions (string, int, float, bool).
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Bool(true) => .Some("true"),
+        .Bool(false) => .Some("false"),
+        .Int(n) => {
+            let s: str = ""
+            std.text.push_i64(mut s, n)
+            .Some(s)
+        },
+        .Float(f) => {
+            let s: str = ""
+            std.text.push_f64_shortest(mut s, f)
+            .Some(s)
+        },
+        _ => .None,
+    }
+}
+
+/// Borrow the underlying `str` if and only if `v` is [[Value.Str]].
+pub fn Value.as_str_view(v: Value) -> Option<view str> {
+    if v is .Str(s) { .Some(s) } else { .None }
+}
+
+/// Convert a [[Value]] to `i64` (integers directly, or strings representing a base-10 `i64`).
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Str(s) => {
+            let bs: [u8] = s
+            let bounds: (u64, u64) = trim_hspace_bounds(bs)
+            if bounds.0 >= bounds.1 {
+                return .None
+            }
+            let parsed: i64 = std.num.parse_i64_bytes(bs[bounds.0..bounds.1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None,
+            }
+            .Some(parsed)
+        },
+        _ => .None,
+    }
+}
+
+/// Convert a [[Value]] to `f64` (floats, ints, or numeric strings).
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Float(f) => .Some(f),
+        .Int(n) => .Some(n.to_f64()),
+        .Str(s) => {
+            let bs: [u8] = s
+            let bounds: (u64, u64) = trim_hspace_bounds(bs)
+            if bounds.0 >= bounds.1 {
+                return .None
+            }
+            let parsed: f64 = std.num.parse_f64_bytes(bs[bounds.0..bounds.1]) catch {
+                std.Malformed { .. } => return .None,
+            }
+            .Some(parsed)
+        },
+        _ => .None,
+    }
+}
+
+/// Convert a [[Value]] to `bool` (`true`/`false`, plus HOCON strings `"true"`/`"yes"`/`"on"` and `"false"`/`"no"`/`"off"`).
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        .Str(s) => {
+            if s == "true" || s == "yes" || s == "on" {
+                .Some(true)
+            } else if s == "false" || s == "no" || s == "off" {
+                .Some(false)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Return a cloned array if `v` is [[Value.Array]].
+pub fn Value.as_array(v: Value) -> Option<Vec<Value>> {
+    if v is .Array(items) { .Some(items.clone()) } else { .None }
+}
+
+/// Borrow the elements of `v` if `v` is [[Value.Array]].
+pub fn Value.as_array_view(v: Value) -> Option<[Value]> {
+    if v is .Array(items) { .Some(items.view_of()) } else { .None }
+}
+
+/// Return cloned entries if `v` is [[Value.Object]].
+pub fn Value.as_object(v: Value) -> Option<Vec<Entry>> {
+    if v is .Object(entries) { .Some(entries.clone()) } else { .None }
+}
+
+/// Borrow the entries of `v` if `v` is [[Value.Object]].
+pub fn Value.as_object_view(v: Value) -> Option<[Entry]> {
+    if v is .Object(entries) { .Some(entries.view_of()) } else { .None }
+}
+
+/// Path helper: look up `path` and convert to `str`.
+pub fn Value.get_str(v: Value, path: str) -> Option<str> {
+    let .Some(node) = v.get_path_view(path) else { return .None }
+    node.as_str()
+}
+
+/// Path helper: look up `path` and convert to `i64`.
+pub fn Value.get_i64(v: Value, path: str) -> Option<i64> {
+    let .Some(node) = v.get_path_view(path) else { return .None }
+    node.as_i64()
+}
+
+/// Path helper: look up `path` and convert to `f64`.
+pub fn Value.get_f64(v: Value, path: str) -> Option<f64> {
+    let .Some(node) = v.get_path_view(path) else { return .None }
+    node.as_f64()
+}
+
+/// Path helper: look up `path` and convert to `bool`.
+pub fn Value.get_bool(v: Value, path: str) -> Option<bool> {
+    let .Some(node) = v.get_path_view(path) else { return .None }
+    node.as_bool()
+}
+
+/// Path helper: look up `path` and return a cloned array.
+pub fn Value.get_array(v: Value, path: str) -> Option<Vec<Value>> {
+    let .Some(node) = v.get_path_view(path) else { return .None }
+    node.as_array()
+}
+
+/// Path helper: look up `path` and return cloned object entries.
+pub fn Value.get_object(v: Value, path: str) -> Option<Vec<Entry>> {
+    let .Some(node) = v.get_path_view(path) else { return .None }
+    node.as_object()
+}

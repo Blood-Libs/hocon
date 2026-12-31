@@ -1,0 +1,95 @@
+/// Diagnostic error types for HOCON parsing, resolution, includes, and unit conversions.
+namespace hocon
+
+/// Category of failure returned by the HOCON parser, resolver, or unit decoders.
+@derive(Copy, Eq, std.Show)
+pub enum ErrorKind {
+    InvalidUtf8,
+    Syntax,
+    UnexpectedEof,
+    InvalidEscape,
+    InvalidPath,
+    DepthLimit,
+    UnresolvedSubstitution,
+    CyclicSubstitution,
+    SubstitutionDepthLimit,
+    InvalidConcat,
+    TypeMismatch,
+    IncludeNotFound,
+    IncludeDepthLimit,
+    IncludeNotObject,
+    InvalidUnit,
+    Overflow,
+}
+
+/// Structured error with 1-based line/column and 0-based byte offset when tied to source input.
+@derive(Eq, std.Show)
+pub struct Error {
+    pub kind: ErrorKind,
+    pub line: u64,
+    pub col: u64,
+    pub offset: u64,
+    pub msg: str,
+}
+
+/// Construct an [[Error]] with explicit source coordinates.
+pub fn Error.at(kind: ErrorKind, line: u64, col: u64, offset: u64, msg: str) -> Error {
+    Error {
+        kind: kind,
+        line: line,
+        col: col,
+        offset: offset,
+        msg: msg.clone(),
+    }
+}
+
+/// Construct a resolver or unit-conversion [[Error]] without a source offset.
+pub fn Error.new(kind: ErrorKind, msg: str) -> Error {
+    Error {
+        kind: kind,
+        line: 0u64,
+        col: 0u64,
+        offset: 0u64,
+        msg: msg.clone(),
+    }
+}
+
+/// Compute 1-based `(line, col)` for a byte offset inside `src`.
+priv fn line_col_at(src: [u8], offset: u64) -> (u64, u64) {
+    let lim: u64 = if offset < src.len() { offset } else { src.len() }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < lim {
+        let b: u8 = src[i]
+        if b == 10u8 {
+            line = line + 1u64
+            col = 1u64
+        } else if b == 13u8 {
+            if i + 1u64 < lim && src[i + 1u64] == 10u8 {
+                i = i + 1u64
+            }
+            line = line + 1u64
+            col = 1u64
+        } else {
+            // Count UTF-8 leading bytes as columns.
+            if (b & 0xC0u8) != 0x80u8 {
+                col = col + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    (line, col)
+}
+
+/// Build an [[Error]] located at byte `offset` in `src`.
+priv fn err_at(src: [u8], offset: u64, kind: ErrorKind, msg: str) -> Error {
+    let lc: (u64, u64) = line_col_at(src, offset)
+    Error {
+        kind: kind,
+        line: lc.0,
+        col: lc.1,
+        offset: offset,
+        msg: msg.clone(),
+    }
+}

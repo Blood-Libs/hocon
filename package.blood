@@ -1,0 +1,10 @@
+/// Pure Blood HOCON (Human-Optimized Config Object Notation) parser, resolver,
+/// units decoder (durations & byte sizes), and JSON/HOCON serializer.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// sans-I/O in-memory includes, compatible with LLVM native, BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "hocon"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

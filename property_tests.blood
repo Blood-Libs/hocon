@@ -1,0 +1,159 @@
+/// Deterministic tape-driven property tests for JSON/HOCON round-trips, merge invariants, and fuzzing.
+namespace hocon
+
+priv fn gen_key(mut t: std.Tape) -> str {
+    let kind: u64 = t.pick(5u64)
+    if kind == 0u64 {
+        let idx: u64 = t.pick(8u64)
+        let s: str = "k_"
+        std.text.push_u64(mut s, idx)
+        return s
+    }
+    if kind == 1u64 {
+        let idx: u64 = t.pick(4u64)
+        let s: str = "a.b-"
+        std.text.push_u64(mut s, idx)
+        return s
+    }
+    if kind == 2u64 {
+        return "include"
+    }
+    if kind == 3u64 {
+        return "k\"q"
+    }
+    ""
+}
+
+priv fn gen_string(mut t: std.Tape) -> str {
+    let len: u64 = t.pick(12u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len + 4u64)
+    let i: u64 = 0u64
+    while i < len {
+        let c: u64 = t.pick(12u64)
+        if c == 0u64 {
+            out.push_byte(34u8) // '"'
+        } else if c == 1u64 {
+            out.push_byte(92u8) // '\\'
+        } else if c == 2u64 {
+            out.push_byte(10u8) // '\n'
+        } else if c == 3u64 {
+            out.push_byte(9u8)  // '\t'
+        } else if c == 4u64 {
+            out.push_byte(32u8) // ' '
+        } else if c == 5u64 {
+            out.push_str("\u{00E9}") // UTF-8 2-byte
+        } else if c == 6u64 {
+            out.push_str("\u{1F603}") // UTF-8 4-byte
+        } else {
+            out.push_byte((97u64 + (c - 7u64)).to_u8())
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn gen_value(mut t: std.Tape, depth: u64) -> Value {
+    let max_kind: u64 = if depth == 0u64 { 5u64 } else { 7u64 }
+    let kind: u64 = t.pick(max_kind)
+    if kind == 0u64 {
+        return .Null
+    }
+    if kind == 1u64 {
+        return .Bool(t.pick(2u64) == 1u64)
+    }
+    if kind == 2u64 {
+        let mag: i64 = t.pick(100_000u64).to_i64()
+        let v: i64 = if t.pick(2u64) == 1u64 { -mag } else { mag }
+        return .Int(v)
+    }
+    if kind == 3u64 {
+        // Non-integer finite float so round-trip preserves `.Float` (exact integer floats parse as `.Int`).
+        let whole: i64 = t.pick(1000u64).to_i64() - 500i64
+        let frac_pick: u64 = t.pick(3u64)
+        let frac: f64 = if frac_pick == 0u64 { 0.25 } else if frac_pick == 1u64 { 0.5 } else { 0.75 }
+        let f: f64 = if whole < 0i64 { whole.to_f64() - frac } else { whole.to_f64() + frac }
+        return .Float(f)
+    }
+    if kind == 4u64 {
+        return .Str(gen_string(mut t))
+    }
+    if kind == 5u64 {
+        let n: u64 = t.pick(4u64)
+        let items: Vec<Value> = Vec.with_capacity<Value>(n)
+        let i: u64 = 0u64
+        while i < n {
+            items.push(gen_value(mut t, depth - 1u64))
+            i = i + 1u64
+        }
+        return .Array(move items)
+    }
+    gen_object(mut t, depth - 1u64)
+}
+
+priv fn gen_object(mut t: std.Tape, depth: u64) -> Value {
+    let n: u64 = t.pick(5u64)
+    let entries: Vec<Entry> = Vec.with_capacity<Entry>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let k: str = gen_key(mut t)
+        // Ensure unique keys so serialization round-trip preserves exact entry list.
+        if entry_index(entries.view_of(), k) is .None {
+            entries.push(Entry { key: move k, value: gen_value(mut t, depth) })
+        }
+        i = i + 1u64
+    }
+    .Object(move entries)
+}
+
+test "property roundtrip to_json to_json_pretty to_hocon" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let obj: Value = gen_object(mut t, 2u64)
+
+    let j1: str = to_json(obj)
+    let r1: Value = parse(j1)?
+    assert r1 == obj
+
+    let j2: str = to_json_pretty(obj)
+    let r2: Value = parse(j2)?
+    assert r2 == obj
+
+    let h1: str = to_hocon(obj)
+    let r3: Value = parse(h1)?
+    assert r3 == obj
+}
+
+test "property object merge idempotency and substitution consistency" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a: i64 = t.pick(5000u64).to_i64()
+    let b: i64 = t.pick(5000u64).to_i64()
+    let src: str = "x = $a\ny = $b\nobj = { p: $${x}, q: $${y} }\nobj = { q: $${y}, r: $${x} }\narr = [$a]\narr += $b\n"
+    let doc: Value = parse(src)?
+    assert doc.get_i64("obj.p") == .Some(a)
+    assert doc.get_i64("obj.q") == .Some(b)
+    assert doc.get_i64("obj.r") == .Some(a)
+    assert (doc.get_path("arr") ?? .Null).at(0u64) == .Some(.Int(a))
+    assert (doc.get_path("arr") ?? .Null).at(1u64) == .Some(.Int(b))
+}
+
+test "property fuzz arbitrary bytes never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(48u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    let alphabet: [u8] = "abc012.:=,+-$$?[]{}#/\n\r \"'\\t"
+    let i: u64 = 0u64
+    while i < len {
+        let idx: u64 = t.pick(alphabet.len())
+        buf.push(alphabet[idx])
+        i = i + 1u64
+    }
+    let res: Result<Value, Error> = try { parse_bytes(buf.view_of())? }
+    match res {
+        .Ok(v) => {
+            // Any accepted document must round-trip cleanly via JSON.
+            let j: str = to_json(v)
+            let reparsed: Value = parse(j)?
+            assert reparsed == v
+        },
+        .Err(_) => {},
+    }
+}

@@ -1,0 +1,559 @@
+/// Comprehensive parser, resolver, merging, substitution, `+=`, and sans-I/O include test suite.
+namespace hocon
+
+test "json superset primitives and containers" {
+    let doc: Value = parse(r#"{
+        "str": "hello",
+        "int": 42,
+        "neg": -9876543210,
+        "flt": 3.14159,
+        "exp": 1.5e-3,
+        "t": true,
+        "f": false,
+        "n": null,
+        "arr": [1, "two", true, null, {"k": "v"}],
+        "empty_obj": {},
+        "empty_arr": []
+    }"#)?
+    assert doc.get_str("str") == .Some("hello")
+    assert doc.get_i64("int") == .Some(42i64)
+    assert doc.get_i64("neg") == .Some(-9876543210i64)
+    assert doc.get_f64("flt") == .Some(3.14159)
+    assert doc.get_f64("exp") == .Some(0.0015)
+    assert doc.get_bool("t") == .Some(true)
+    assert doc.get_bool("f") == .Some(false)
+    assert doc.get("n") == .Some(.Null)
+    assert doc.get("empty_obj") == .Some(.Object(Vec.new<Entry>()))
+    assert doc.get("empty_arr") == .Some(.Array(Vec.new<Value>()))
+    let .Some(arr) = doc.get_array("arr") else {
+        assert false
+        return
+    }
+    assert arr.len() == 5u64
+    assert arr[0u64] == .Int(1i64)
+    assert arr[1u64] == .Str("two")
+    assert arr[2u64] == .Bool(true)
+    assert arr[3u64] == .Null
+    assert arr[4u64].get_str("k") == .Some("v")
+}
+
+test "root array and empty documents" {
+    let arr: Value = parse("[10, 20, 30]")?
+    assert arr.at(0u64) == .Some(.Int(10i64))
+    assert arr.at(2u64) == .Some(.Int(30i64))
+    assert arr.at(3u64) == .None
+
+    let empty1: Value = parse("")?
+    assert empty1 == .Object(Vec.new<Entry>())
+    let empty2: Value = parse("   # only comment\n   // second comment\n")?
+    assert empty2 == .Object(Vec.new<Entry>())
+}
+
+test "json string escapes and utf16 surrogate pairs" {
+    let doc: Value = parse(r#"{
+        "a": "dn\"d\"jf",
+        "b": "\ud83d\ude03",
+        "c": "line1\nline2\t\\\/\b\f\r",
+        "d": "\u0061\u00e9\u4e2d",
+        "dn\"key": "ok"
+    }"#)?
+    assert doc.get_str("a") == .Some("dn\"d\"jf")
+    assert doc.get_str("b") == .Some("\u{1F603}")
+    assert doc.get_str("c") == .Some("line1\nline2\t\\/\x08\x0c\r")
+    assert doc.get_str("d") == .Some("a\u{00E9}\u{4E2D}")
+    assert doc.get("dn\"key") == .Some(.Str("ok"))
+
+    // Invalid escapes must fail with InvalidEscape
+    let bad1: Result<Value, Error> = try { parse(r#"{"x": "\uD800"}"#)? }
+    assert bad1 is .Err(Error { kind: .InvalidEscape, .. })
+    let bad2: Result<Value, Error> = try { parse(r#"{"x": "\uDC00"}"#)? }
+    assert bad2 is .Err(Error { kind: .InvalidEscape, .. })
+    let bad3: Result<Value, Error> = try { parse(r#"{"x": "\uZZZZ"}"#)? }
+    assert bad3 is .Err(Error { kind: .InvalidEscape, .. })
+    let bad4: Result<Value, Error> = try { parse(r#"{"x": "\q"}"#)? }
+    assert bad4 is .Err(Error { kind: .InvalidEscape, .. })
+}
+
+test "multiline triple-quoted strings and trailing extra quotes" {
+    let src: str = "{\n  a : \"\"\"my \"single line\" string\"\"\"\n  b : \"\"\"line1\nline2\\nraw\"\"\"\n  c : \"\"\"foo\"\"\"\"\n  d : \"\"\"bar\"\"\"\"\"\n  e : \"\"\"\"\"\"\n}"
+    let doc: Value = parse(src)?
+    assert doc.get_str("a") == .Some("my \"single line\" string")
+    assert doc.get_str("b") == .Some("line1\nline2\\nraw")
+    assert doc.get_str("c") == .Some("foo\"")
+    assert doc.get_str("d") == .Some("bar\"\"")
+    assert doc.get_str("e") == .Some("")
+}
+
+test "unquoted strings trimming numbers booleans and comments" {
+    let doc: Value = parse(r#"
+        // top comment
+        # hash comment
+        host = 127.0.0.1 // ip stays string
+        timeout = 10ms # unit stays string
+        zip = 01310
+        dot = .5
+        greeting :   hello   world   
+        sentence = true story
+        with_null = null bar 42 baz null true 3.14 hi null
+        rel_path = ./dir1/sub
+        trailing_commas = [1, 2, 3,]
+        arr_nl = [
+            10 // inline comment
+            # hash line
+            20
+        ]
+    "#)?
+    assert doc.get_str("host") == .Some("127.0.0.1")
+    assert doc.get_str("timeout") == .Some("10ms")
+    assert doc.get_str("zip") == .Some("01310")
+    assert doc.get_str("dot") == .Some(".5")
+    assert doc.get_str("greeting") == .Some("hello   world")
+    assert doc.get_str("sentence") == .Some("true story")
+    assert doc.get_str("with_null") == .Some("null bar 42 baz null true 3.14 hi null")
+    assert doc.get_str("rel_path") == .Some("./dir1/sub")
+    assert (doc.get_path("trailing_commas") ?? .Null).at(2u64) == .Some(.Int(3i64))
+    assert (doc.get_path("arr_nl") ?? .Null).at(0u64) == .Some(.Int(10i64))
+    assert (doc.get_path("arr_nl") ?? .Null).at(1u64) == .Some(.Int(20i64))
+}
+
+test "windows crlf and optional braces and separators" {
+    let doc: Value = parse("title = \"test\"\r\n\r\nchild1 {\r\nhome = \"./dir1\"\r\n}\r\n\nchild2 {\nhome = \"./dir2\"\n}\r\na:\r\n  5\r\nb = 6")?
+    assert doc.get_str("title") == .Some("test")
+    assert doc.get_str("child1.home") == .Some("./dir1")
+    assert doc.get_str("child2.home") == .Some("./dir2")
+    assert doc.get_i64("a") == .Some(5i64)
+    assert doc.get_i64("b") == .Some(6i64)
+}
+
+test "dotted paths quoted segments empty keys and hyphen keys" {
+    let doc: Value = parse(r#"
+        a.b.c = 1
+        "a.b".c = 2
+        nested."x.y".z = 3
+        "" = 99
+        wrap."".inner = 100
+        concurrency {
+            server-threads = 16
+            client-threads: 8
+            foo-bar {
+                nested-config = true
+            }
+        }
+        include = "literal key"
+        include.sub = 7
+    "#)?
+    assert doc.get_i64("a.b.c") == .Some(1i64)
+    assert doc.get_i64("\"a.b\".c") == .Some(2i64)
+    assert doc.get_i64("nested.\"x.y\".z") == .Some(3i64)
+    assert doc.get("") == .Some(.Int(99i64))
+    assert doc.get_i64("wrap.\"\".inner") == .Some(100i64)
+    assert doc.get_i64("concurrency.server-threads") == .Some(16i64)
+    assert doc.get_i64("concurrency.client-threads") == .Some(8i64)
+    assert doc.get_bool("concurrency.foo-bar.nested-config") == .Some(true)
+    // "include = ..." followed by "include.sub = 7" replaces primitive with object { sub: 7 }
+    assert doc.get_i64("include.sub") == .Some(7i64)
+
+    let doc2: Value = parse("include: \"as-string\"")?
+    assert doc2.get_str("include") == .Some("as-string")
+}
+
+test "deep object merging and last-wins primitive overwrite" {
+    let doc: Value = parse(r#"
+        foo : { a : 42, sub : { x : 1, y : 2 } }
+        foo : { b : 43, sub : { y : 99, z : 3 } }
+        reset : { old : 1 }
+        reset : 500
+        reset : { fresh : 2 }
+        to_arr : { a : 1 }
+        to_arr : [10, 20]
+        to_obj : [1, 2, 3]
+        to_obj : { k : 7 }
+        arr_replace : [1, 2, 3, 4]
+        arr_replace : [5, 6]
+    "#)?
+    assert doc.get_i64("foo.a") == .Some(42i64)
+    assert doc.get_i64("foo.b") == .Some(43i64)
+    assert doc.get_i64("foo.sub.x") == .Some(1i64)
+    assert doc.get_i64("foo.sub.y") == .Some(99i64)
+    assert doc.get_i64("foo.sub.z") == .Some(3i64)
+    // Primitive cleared earlier object history
+    assert doc.get_path("reset.old") == .None
+    assert doc.get_i64("reset.fresh") == .Some(2i64)
+    assert (doc.get_path("to_arr") ?? .Null).at(0u64) == .Some(.Int(10i64))
+    assert doc.get_i64("to_obj.k") == .Some(7i64)
+    let .Some(ar) = doc.get_array("arr_replace") else {
+        assert false
+        return
+    }
+    assert ar.len() == 2u64
+    assert ar[0u64] == .Int(5i64)
+    assert ar[1u64] == .Int(6i64)
+}
+
+test "same-line concatenation of strings arrays and objects" {
+    let doc: Value = parse(r#"
+        s1 = "hello"" world n°"1
+        s2 = "foo" "bar"
+        arr = [1, 2] [3, 4] [5]
+        obj = { a: 1, nested: { p: 1 } } { b: 2, nested: { q: 2 } }
+    "#)?
+    assert doc.get_str("s1") == .Some("hello world n°1")
+    assert doc.get_str("s2") == .Some("foo bar")
+    let .Some(arr) = doc.get_array("arr") else {
+        assert false
+        return
+    }
+    assert arr.len() == 5u64
+    assert arr[0u64] == .Int(1i64)
+    assert arr[4u64] == .Int(5i64)
+    assert doc.get_i64("obj.a") == .Some(1i64)
+    assert doc.get_i64("obj.b") == .Some(2i64)
+    assert doc.get_i64("obj.nested.p") == .Some(1i64)
+    assert doc.get_i64("obj.nested.q") == .Some(2i64)
+
+    // Mixed container + scalar concat must fail
+    let bad: Result<Value, Error> = try { parse("x = \"hi\" { a: 1 }")? }
+    assert bad is .Err(Error { kind: .InvalidConcat, .. })
+}
+
+test "substitutions forward backward nested and optional" {
+    let doc: Value = parse(r#"
+        a = "before"
+        before = ${a}
+        after = ${b}
+        b = "after"
+        who = "world"
+        num = 1
+        bar = "hello "${who}" n°"${num}
+        greeting = hello ${who}"!"
+        arr = [1, 2, 3]
+        wrapped = [${arr}]
+        strings {
+            new-a = ${strings.a}
+            new-ab = ${strings.a}${strings.b}
+            a = "a"
+            b = "b"
+        }
+        arrays {
+            ofObject = [${strings}]
+        }
+        opt_present = ${?who}
+        opt_missing = ${?does_not_exist}
+        opt_default = "fallback"
+        opt_default = ${?does_not_exist}
+        opt_in_concat = "prefix-"${?does_not_exist}"-suffix"
+        opt_edge_ws = "hello" ${?does_not_exist}
+    "#)?
+    assert doc.get_str("before") == .Some("before")
+    assert doc.get_str("after") == .Some("after")
+    assert doc.get_str("bar") == .Some("hello world n°1")
+    assert doc.get_str("greeting") == .Some("hello world!")
+    assert ((doc.get_path("wrapped") ?? .Null).at(0u64) ?? .Null).at(1u64) == .Some(.Int(2i64))
+    assert doc.get_str("strings.new-a") == .Some("a")
+    assert doc.get_str("strings.new-ab") == .Some("ab")
+    assert ((doc.get_path("arrays.ofObject") ?? .Null).at(0u64) ?? .Null).get_str("new-ab") == .Some("ab")
+    assert doc.get_str("opt_present") == .Some("world")
+    assert doc.get("opt_missing") == .None
+    assert doc.get_str("opt_default") == .Some("fallback")
+    assert doc.get_str("opt_in_concat") == .Some("prefix--suffix")
+    assert doc.get_str("opt_edge_ws") == .Some("hello")
+
+    // Missing required substitution must fail
+    let missing: Result<Value, Error> = try { parse(r#"x = ${nope}"#)? }
+    assert missing is .Err(Error { kind: .UnresolvedSubstitution, .. })
+}
+
+test "self-reference substitutions for arrays objects and strings" {
+    let doc: Value = parse(r#"
+        a = [1, 2]
+        a = ${a} [3, 4]
+        a = ${a} [5, 6]
+
+        obj = { a: 1 }
+        obj = ${obj} { b: 2 }
+        obj = ${obj} { c: 3 }
+
+        s = "hi"
+        s = ${s}" there"
+
+        // Issue-26 style: array of objects with distinct keys and self-ref concat
+        Fields = [1, 2]
+        WazuhParsers = [
+            { Fields = ${Fields} [3] }
+            { Fields = [9] }
+        ]
+        DefaultParsers = ["asdf"]
+        ExtraParsers = ["qwer"]
+        DefaultParsers = ${DefaultParsers} ${ExtraParsers}
+
+        // Optional self-ref with no prior value omits field
+        empty_opt = ${?empty_opt}
+    "#)?
+    let .Some(a) = doc.get_array("a") else {
+        assert false
+        return
+    }
+    assert a.len() == 6u64
+    assert a[0u64] == .Int(1i64)
+    assert a[5u64] == .Int(6i64)
+
+    assert doc.get_i64("obj.a") == .Some(1i64)
+    assert doc.get_i64("obj.b") == .Some(2i64)
+    assert doc.get_i64("obj.c") == .Some(3i64)
+    assert doc.get_str("s") == .Some("hi there")
+
+    let .Some(wp) = doc.get_array("WazuhParsers") else {
+        assert false
+        return
+    }
+    assert wp.len() == 2u64
+    assert (wp[0u64].get_path("Fields") ?? .Null).at(2u64) == .Some(.Int(3i64))
+    assert (wp[1u64].get_path("Fields") ?? .Null).at(0u64) == .Some(.Int(9i64))
+
+    let .Some(dp) = doc.get_array("DefaultParsers") else {
+        assert false
+        return
+    }
+    assert dp.len() == 2u64
+    assert dp[0u64] == .Str("asdf")
+    assert dp[1u64] == .Str("qwer")
+    assert doc.get("empty_opt") == .None
+}
+
+test "plus-equals array append operator" {
+    let doc: Value = parse(r#"
+        a += 1
+        a += 2
+
+        b = [1]
+        b += 2
+        "b" += 3
+
+        objs += { x: 1 }
+        objs += { x: 2 }
+        objs += { x: 3, y: 4 }
+        objs += { z: 5, nested: { g: 6 } }
+
+        array1 = [1, 2]
+        v = ${array1}
+        v += "v3"
+
+        nested.list += "first"
+        nested.list += "second"
+    "#)?
+    let .Some(a) = doc.get_array("a") else {
+        assert false
+        return
+    }
+    assert a.len() == 2u64
+    assert a[0u64] == .Int(1i64)
+    assert a[1u64] == .Int(2i64)
+
+    let .Some(b) = doc.get_array("b") else {
+        assert false
+        return
+    }
+    assert b.len() == 3u64
+    assert b[2u64] == .Int(3i64)
+
+    let .Some(objs) = doc.get_array("objs") else {
+        assert false
+        return
+    }
+    assert objs.len() == 4u64
+    assert objs[0u64].get_i64("x") == .Some(1i64)
+    assert objs[1u64].get_i64("x") == .Some(2i64)
+    assert objs[2u64].get_i64("y") == .Some(4i64)
+    assert objs[3u64].get_i64("nested.g") == .Some(6i64)
+
+    let .Some(v) = doc.get_array("v") else {
+        assert false
+        return
+    }
+    assert v.len() == 3u64
+    assert v[0u64] == .Int(1i64)
+    assert v[2u64] == .Str("v3")
+
+    assert (doc.get_path("nested.list") ?? .Null).at(1u64) == .Some(.Str("second"))
+
+    // Applying += to non-array fails with TypeMismatch
+    let bad: Result<Value, Error> = try { parse("x = 1\nx += 2")? }
+    assert bad is .Err(Error { kind: .TypeMismatch, .. })
+}
+
+test "cycle detection direct and indirect" {
+    let c1: Result<Value, Error> = try { parse(r#"a = ${a}"#)? }
+    assert c1 is .Err(Error { kind: .CyclicSubstitution, .. })
+
+    let c2: Result<Value, Error> = try { parse(r#"a = ${b}
+b = ${a}"#)? }
+    assert c2 is .Err(Error { kind: .CyclicSubstitution, .. })
+
+    let c3: Result<Value, Error> = try { parse(r#"a = ${b}
+b = ${c}
+c = ${a}"#)? }
+    assert c3 is .Err(Error { kind: .CyclicSubstitution, .. })
+
+    let c4: Result<Value, Error> = try { parse(r#"a = 1
+a = ${b}
+b = ${a}"#)? }
+    assert c4 is .Err(Error { kind: .CyclicSubstitution, .. })
+}
+
+test "sans-io includes map and custom resolver with relative substitutions" {
+    let opts: ParseOptions = ParseOptions.default()
+    opts.includes.insert("base.conf", r#"host = "localhost"
+port = 8080
+endpoint = ${host}":"${port}"#)
+    opts.includes.insert("override.conf", "port = 9090")
+    opts.includes.insert("scoped.conf", r#"x = 10
+y = ${x}
+global_ref = ${root_val}"#)
+    opts.env.insert("APP_MODE", "production")
+
+    let doc: Value = parse_with(r#"
+        root_val = 777
+        include "base.conf"
+        include file("override.conf")
+        include "missing-optional.conf"
+        include url("http://missing.example/opt.conf")
+        include classpath("missing-cp.conf")
+        sub {
+            include required("scoped.conf")
+        }
+        mode = "dev"
+        mode = ${?APP_MODE}
+        unset_env = "kept"
+        unset_env = ${?UNSET_ENV_VAR}
+    "#, opts)?
+
+    assert doc.get_str("host") == .Some("localhost")
+    assert doc.get_i64("port") == .Some(9090i64)
+    assert doc.get_str("endpoint") == .Some("localhost:9090")
+    assert doc.get_i64("sub.x") == .Some(10i64)
+    assert doc.get_i64("sub.y") == .Some(10i64)
+    assert doc.get_i64("sub.global_ref") == .Some(777i64)
+    assert doc.get_str("mode") == .Some("production")
+    assert doc.get_str("unset_env") == .Some("kept")
+
+    // Missing required include must fail with IncludeNotFound
+    let opts2: ParseOptions = ParseOptions.default()
+    let req_fail: Result<Value, Error> = try { parse_with("include required(file(\"absent.conf\"))", opts2)? }
+    assert req_fail is .Err(Error { kind: .IncludeNotFound, .. })
+
+    // Cyclic include hits IncludeDepthLimit
+    let opts3: ParseOptions = ParseOptions.default()
+    opts3.max_include_depth = 4u64
+    opts3.includes.insert("loop.conf", "include \"loop.conf\"")
+    let inc_loop: Result<Value, Error> = try { parse_with("include \"loop.conf\"", opts3)? }
+    assert inc_loop is .Err(Error { kind: .IncludeDepthLimit, .. })
+
+    // Custom callback distinguishing IncludeKind
+    let opts4: ParseOptions = ParseOptions.default()
+    let doc4: Value = parse_with_resolver(
+        "include file(\"a\")\ninclude url(\"b\")\ninclude classpath(\"c\")",
+        opts4,
+    ) { kind, target =>
+        match kind {
+            .File => if target == "a" { .Some("from_file = 1") } else { .None },
+            .Url => if target == "b" { .Some("from_url = 2") } else { .None },
+            .Classpath => if target == "c" { .Some("from_cp = 3") } else { .None },
+            .Any => .None,
+        }
+    }?
+    assert doc4.get_i64("from_file") == .Some(1i64)
+    assert doc4.get_i64("from_url") == .Some(2i64)
+    assert doc4.get_i64("from_cp") == .Some(3i64)
+}
+
+test "depth limit and syntax error rejections" {
+    let opts: ParseOptions = ParseOptions.default()
+    opts.max_depth = 4u64
+    let deep: Result<Value, Error> = try { parse_with("{a:{b:{c:{d:{e:1}}}}}", opts)? }
+    assert deep is .Err(Error { kind: .DepthLimit, .. })
+
+    let bad_utf8: [u8; 3] = [0xFFu8, 0xFEu8, 0xFDu8]
+    let u_err: Result<Value, Error> = try { parse_bytes(bad_utf8)? }
+    assert u_err is .Err(Error { kind: .InvalidUtf8, .. })
+
+    let bad1: Result<Value, Error> = try { parse("{ a = 1")? }
+    assert bad1 is .Err(Error { kind: .UnexpectedEof, .. })
+
+    let bad2: Result<Value, Error> = try { parse("[1,,2]")? }
+    assert bad2 is .Err(Error { kind: .Syntax, .. })
+
+    let bad3: Result<Value, Error> = try { parse("{ a: 1 } }")? }
+    assert bad3 is .Err(Error { kind: .Syntax, .. })
+
+    let bad4: Result<Value, Error> = try { parse(r#"a = ${}"#)? }
+    assert bad4 is .Err(Error { kind: .InvalidPath, .. })
+}
+
+test "advanced merges across substitutions quoted subst paths and unicode whitespace" {
+    // Forward object merge via substitution, cross-layer object merge, indirect path through subst,
+    // repeated self-referential array-of-objects concat, and Unicode BOM/NBSP horizontal whitespace.
+    let src: str = "\u{FEFF}"
+    src.push(r#"
+        x = { b: 42 }
+        a = ${x}
+        c = ${a.b}
+
+        base = { p: 1 }
+        m1 = ${base}
+        m1 = { q: 2 }
+
+        m2 = { p: 10 }
+        m2 = ${base}
+
+        merged = { a: 1 }
+        merged = ${merged} { b: 2 }
+        merged.c = 3
+
+        chain = [ { a: 1, b: 2 }, { a: 2, b: 4 } ]
+        chain = ${chain} [ { a: 3, b: 6 }, { a: 4, b: 8 } ]
+        chain = ${chain} [ { a: 5, b: 10 }, { a: 6, b: 12 } ]
+
+        "dot.key" = "quoted-target"
+        qref = ${"dot.key"}
+    "#)
+    let doc: Value = parse(src)?
+    assert doc.get_i64("c") == .Some(42i64)
+    assert doc.get_i64("m1.p") == .Some(1i64)
+    assert doc.get_i64("m1.q") == .Some(2i64)
+    assert doc.get_i64("m2.p") == .Some(1i64)
+    assert doc.get_i64("merged.a") == .Some(1i64)
+    assert doc.get_i64("merged.b") == .Some(2i64)
+    assert doc.get_i64("merged.c") == .Some(3i64)
+    assert doc.get_str("qref") == .Some("quoted-target")
+
+    let .Some(ch) = doc.get_array("chain") else {
+        assert false
+        return
+    }
+    assert ch.len() == 6u64
+    assert ch[0u64].get_i64("a") == .Some(1i64)
+    assert ch[5u64].get_i64("b") == .Some(12i64)
+
+    // NBSP U+00A0 horizontal whitespace around separators
+    let nbsp_doc: Value = parse("k\u{00A0}=\u{00A0}123")?
+    assert nbsp_doc.get_i64("k") == .Some(123i64)
+
+    // Include root not an object -> IncludeNotObject
+    let opts: ParseOptions = ParseOptions.default()
+    opts.includes.insert("arr.conf", "[1, 2, 3]")
+    let inc_arr: Result<Value, Error> = try { parse_with("include \"arr.conf\"", opts)? }
+    assert inc_arr is .Err(Error { kind: .IncludeNotObject, .. })
+
+    // Substitution depth limit
+    let opts_d: ParseOptions = ParseOptions.default()
+    opts_d.max_subst_depth = 3u64
+    let deep_s: Result<Value, Error> = try {
+        parse_with(r#"a = ${b}
+b = ${c}
+c = ${d}
+d = ${e}
+e = 1"#, opts_d)?
+    }
+    assert deep_s is .Err(Error { kind: .SubstitutionDepthLimit, .. })
+}
+

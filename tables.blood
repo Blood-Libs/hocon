@@ -1,0 +1,294 @@
+/// 256-byte lookup tables and low-level byte/UTF-8 helpers for zero-copy HOCON scanning.
+namespace hocon
+
+/// Bitflags stored in [[CHAR_FLAGS]].
+priv const CF_HSPACE: u8 = 1u8       // ' ', '\t', 0x0B, 0x0C
+priv const CF_NEWLINE: u8 = 2u8      // '\n', '\r'
+priv const CF_FORBIDDEN: u8 = 4u8    // HOCON forbidden unquoted characters
+priv const CF_DIGIT: u8 = 8u8        // '0'..'9'
+priv const CF_KEY_SAFE: u8 = 16u8    // Safe ASCII char inside unquoted HOCON emitted key
+
+// Forbidden in HOCON unquoted strings:
+// $ (36), " (34), { (123), } (125), [ (91), ] (93), : (58), = (61),
+// , (44), + (43), # (35), ` (96), ^ (94), ? (63), ! (33), @ (64),
+// * (42), & (38), \ (92), \n (10), \r (13)
+// Safe emitted key chars: A-Z, a-z, 0-9, '_', '-'
+priv const CHAR_FLAGS: [u8; 256] = [
+    // 0x00..0x0F
+    0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,
+    0u8,  1u8,  6u8,  1u8,  1u8,  6u8,  0u8,  0u8,
+    // 0x10..0x1F
+    0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,
+    0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,
+    // 0x20..0x2F: ' '(32) !(33) "(34) #(35) $(36) %(37) &(38) '(39) ((40) )(41) *(42) +(43) ,(44) -(45) .(46) /(47)
+    1u8,  4u8,  4u8,  4u8,  4u8,  0u8,  4u8,  0u8,
+    0u8,  0u8,  4u8,  4u8,  4u8,  16u8, 0u8,  0u8,
+    // 0x30..0x3F: 0-9(48..57) :(58) ;(59) <(60) =(61) >(62) ?(63)
+    24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8, 24u8,
+    24u8, 24u8, 4u8,  0u8,  0u8,  4u8,  0u8,  4u8,
+    // 0x40..0x4F: @(64) A-O(65..79)
+    4u8,  16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    // 0x50..0x5F: P-Z(80..90) [(91) \(92) ](93) ^(94) _(95)
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 4u8,  4u8,  4u8,  4u8,  16u8,
+    // 0x60..0x6F: `(96) a-o(97..111)
+    4u8,  16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    // 0x70..0x7F: p-z(112..122) {(123) |(124) }(125) ~(126) DEL(127)
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 4u8,  0u8,  4u8,  0u8,  0u8,
+    // 0x80..0xFF: non-ASCII UTF-8 bytes
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// Hex digit value (0..15), or 255 for non-hex bytes.
+priv const HEX_VAL: [u8; 256] = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,
+    8u8,   9u8,   255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 10u8,  11u8,  12u8,  13u8,  14u8,  15u8,  255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 10u8,  11u8,  12u8,  13u8,  14u8,  15u8,  255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+]
+
+priv const HEX_DIGITS: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+]
+
+@inline
+priv fn is_ascii_hspace(b: u8) -> bool {
+    (CHAR_FLAGS[b.to_u64()] & CF_HSPACE) != 0u8
+}
+
+@inline
+priv fn is_newline_byte(b: u8) -> bool {
+    (CHAR_FLAGS[b.to_u64()] & CF_NEWLINE) != 0u8
+}
+
+@inline
+priv fn is_forbidden_unquoted(b: u8) -> bool {
+    (CHAR_FLAGS[b.to_u64()] & CF_FORBIDDEN) != 0u8
+}
+
+@inline
+priv fn is_digit_byte(b: u8) -> bool {
+    (CHAR_FLAGS[b.to_u64()] & CF_DIGIT) != 0u8
+}
+
+@inline
+priv fn is_key_safe_byte(b: u8) -> bool {
+    (CHAR_FLAGS[b.to_u64()] & CF_KEY_SAFE) != 0u8
+}
+
+/// If `src[pos..]` starts with a horizontal whitespace sequence (ASCII or HOCON Unicode
+/// whitespace: BOM U+FEFF, NBSP U+00A0, U+1680, U+2000..=U+200A, U+202F, U+205F, U+3000,
+/// plus ASCII 0x1C..=0x1F), returns its byte length; otherwise 0.
+@inline
+priv fn hspace_len_at(src: [u8], pos: u64) -> u64 {
+    let n: u64 = src.len()
+    if pos >= n {
+        return 0u64
+    }
+    let b0: u8 = src[pos]
+    if b0 < 0x80u8 {
+        if is_ascii_hspace(b0) || (b0 >= 0x1Cu8 && b0 <= 0x1Fu8) {
+            return 1u64
+        }
+        return 0u64
+    }
+    // U+00A0 NBSP: C2 A0
+    if b0 == 0xC2u8 && pos + 1u64 < n && src[pos + 1u64] == 0xA0u8 {
+        return 2u64
+    }
+    if pos + 2u64 < n {
+        let b1: u8 = src[pos + 1u64]
+        let b2: u8 = src[pos + 2u64]
+        // U+FEFF BOM: EF BB BF
+        if b0 == 0xEFu8 && b1 == 0xBBu8 && b2 == 0xBFu8 {
+            return 3u64
+        }
+        // U+1680 OGHAM SPACE MARK: E1 9A 80
+        if b0 == 0xE1u8 && b1 == 0x9Au8 && b2 == 0x80u8 {
+            return 3u64
+        }
+        // U+2000..=U+200A (E2 80 80..8A), U+202F (E2 80 AF), U+205F (E2 81 9F)
+        if b0 == 0xE2u8 {
+            if b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8Au8) || b2 == 0xAFu8) {
+                return 3u64
+            }
+            if b1 == 0x81u8 && b2 == 0x9Fu8 {
+                return 3u64
+            }
+        }
+        // U+3000 IDEOGRAPHIC SPACE: E3 80 80
+        if b0 == 0xE3u8 && b1 == 0x80u8 && b2 == 0x80u8 {
+            return 3u64
+        }
+    }
+    0u64
+}
+
+/// Trim leading and trailing HOCON horizontal whitespace from a byte slice, returning `(start, end)`.
+priv fn trim_hspace_bounds(bs: [u8]) -> (u64, u64) {
+    let n: u64 = bs.len()
+    let s: u64 = 0u64
+    while s < n {
+        let hl: u64 = hspace_len_at(bs, s)
+        if hl == 0u64 {
+            break
+        }
+        s = s + hl
+    }
+    let e: u64 = n
+    while e > s {
+        let b: u8 = bs[e - 1u64]
+        if b < 0x80u8 {
+            if is_ascii_hspace(b) || (b >= 0x1Cu8 && b <= 0x1Fu8) {
+                e = e - 1u64
+                continue
+            }
+            break
+        }
+        if e - s >= 2u64 && bs[e - 2u64] == 0xC2u8 && b == 0xA0u8 {
+            e = e - 2u64
+            continue
+        }
+        if e - s >= 3u64 && hspace_len_at(bs, e - 3u64) == 3u64 {
+            e = e - 3u64
+            continue
+        }
+        break
+    }
+    (s, e)
+}
+
+/// Trim leading HOCON horizontal whitespace from `bs`, returning start offset.
+priv fn trim_hspace_start(bs: [u8]) -> u64 {
+    let n: u64 = bs.len()
+    let s: u64 = 0u64
+    while s < n {
+        let hl: u64 = hspace_len_at(bs, s)
+        if hl == 0u64 {
+            break
+        }
+        s = s + hl
+    }
+    s
+}
+
+/// Trim trailing HOCON horizontal whitespace from `bs`, returning end offset.
+priv fn trim_hspace_end(bs: [u8]) -> u64 {
+    let e: u64 = bs.len()
+    while e > 0u64 {
+        let b: u8 = bs[e - 1u64]
+        if b < 0x80u8 {
+            if is_ascii_hspace(b) || (b >= 0x1Cu8 && b <= 0x1Fu8) {
+                e = e - 1u64
+                continue
+            }
+            break
+        }
+        if e >= 2u64 && bs[e - 2u64] == 0xC2u8 && b == 0xA0u8 {
+            e = e - 2u64
+            continue
+        }
+        if e >= 3u64 && hspace_len_at(bs, e - 3u64) == 3u64 {
+            e = e - 3u64
+            continue
+        }
+        break
+    }
+    e
+}
+
+/// Encode a valid Unicode scalar value (`0..=0x10FFFF`, not a surrogate) into `out` as UTF-8.
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Fast linear key lookup inside a `Vec<Entry>` using length + first/last byte pre-filter.
+@inline
+priv fn entry_index(entries: [Entry], key: str) -> Option<u64> {
+    let kb: [u8] = key
+    let klen: u64 = kb.len()
+    let n: u64 = entries.len()
+    if klen == 0u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let ek: [u8] = entries[i].key
+            if ek.len() == 0u64 {
+                return .Some(i)
+            }
+            i = i + 1u64
+        }
+        return .None
+    }
+    let k0: u8 = kb[0u64]
+    let kl: u8 = kb[klen - 1u64]
+    let i: u64 = 0u64
+    while i < n {
+        let ek: [u8] = entries[i].key
+        if ek.len() == klen && ek[0u64] == k0 && ek[klen - 1u64] == kl && std.bytes.eq(ek, kb) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}

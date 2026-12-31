@@ -1,0 +1,48 @@
+/// Internal AST produced by the HOCON scanner prior to object merging and substitution resolution.
+namespace hocon
+
+/// Assignment operator for a field statement.
+@derive(Copy, Eq)
+priv enum AssignOp {
+    Set,
+    Append,
+}
+
+/// A `${path}` or `${?path}` substitution reference.
+priv struct SubstRef {
+    path: Vec<str>,
+    optional: bool,
+    /// Relative prefix when the substitution originated inside an `include` nested in an object.
+    include_prefix: Vec<str>,
+    offset: u64,
+}
+
+/// A single statement inside an object body (includes are already expanded inline during parsing).
+priv struct RawStmt {
+    path: Vec<str>,
+    op: AssignOp,
+    expr: RawExpr,
+    offset: u64,
+}
+
+/// Parsed HOCON expression before merge and substitution evaluation.
+priv enum RawExpr {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Unquoted(str),
+    Ws(str),
+    Array(Vec<RawExpr>),
+    Object(Vec<RawStmt>),
+    Subst(SubstRef),
+    Concat(Vec<RawExpr>),
+}
+
+/// Root document produced by the scanner, plus summary flags enabling fast-path resolution.
+priv struct RawDoc {
+    expr: RawExpr,
+    has_subst: bool,
+    has_append: bool,
+}

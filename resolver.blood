@@ -1,0 +1,1177 @@
+/// HOCON object merger, layered substitution resolver (with self-reference look-behind and
+/// cycle detection), fast-path evaluator, and public `parse*` entry points.
+namespace hocon
+
+/// A single layer in a field's declaration history.
+priv enum Layer {
+    Obj(Vec<ResField>),
+    Expr(RawExpr),
+    Append(RawExpr),
+}
+
+/// One key inside the intermediate merged tree, preserving declaration order and layer history.
+priv struct ResField {
+    key: str,
+    layers: Vec<Layer>,
+}
+
+/// Result of resolving a layer or expression: either a concrete [[Value]] or absent (`${?missing}`).
+priv enum ResOutcome {
+    Present(Value),
+    Absent,
+}
+
+/// Active resolution frame used to distinguish legal self-reference look-behind from cycles.
+priv struct ActiveFrame {
+    path: Vec<str>,
+    layer_idx: u64,
+    /// True when the frame entered via another field's substitution (not direct nesting).
+    via_subst: bool,
+}
+
+/// Mutable state passed through the resolver.
+priv struct ResolverState {
+    max_depth: u64,
+    max_subst_depth: u64,
+    subst_depth: u64,
+    resolving: Vec<ActiveFrame>,
+    /// Memoization cache for resolved top-level paths (`path_key -> ResOutcome`).
+    cache: Map<str, ResOutcome>,
+}
+
+priv fn ResolverState.new(max_depth: u64, max_subst_depth: u64) -> ResolverState {
+    ResolverState {
+        max_depth: max_depth,
+        max_subst_depth: max_subst_depth,
+        subst_depth: 0u64,
+        resolving: Vec.with_capacity<ActiveFrame>(16u64),
+        cache: Map.new<str, ResOutcome>(),
+    }
+}
+
+/// Find index of `key` in `fields` with first/last byte pre-filter.
+@inline
+priv fn res_field_index(fields: [ResField], key: str) -> Option<u64> {
+    let kb: [u8] = key
+    let klen: u64 = kb.len()
+    let n: u64 = fields.len()
+    if klen == 0u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let fk: [u8] = fields[i].key
+            if fk.len() == 0u64 {
+                return .Some(i)
+            }
+            i = i + 1u64
+        }
+        return .None
+    }
+    let k0: u8 = kb[0u64]
+    let kl: u8 = kb[klen - 1u64]
+    let i: u64 = 0u64
+    while i < n {
+        let fk: [u8] = fields[i].key
+        if fk.len() == klen && fk[0u64] == k0 && fk[klen - 1u64] == kl && std.bytes.eq(fk, kb) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Check equality of two `Vec<str>` paths.
+priv fn paths_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Encode a path into an unambiguous cache key (NUL-separated); single-segment fast path avoids Bytes alloc.
+priv fn encode_cache_key(path: [str]) -> str {
+    if path.len() == 1u64 {
+        return path[0u64].clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < path.len() {
+        if i > 0u64 {
+            b.push_byte(0u8)
+        }
+        b.push_str(path[i])
+        i = i + 1u64
+    }
+    b.into_str_lossy()
+}
+
+/// Join path segments with `.` for env lookup and error diagnostics.
+priv fn join_path_dots(path: [str]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < path.len() {
+        if i > 0u64 {
+            b.push_byte(46u8)
+        }
+        b.push_str(path[i])
+        i = i + 1u64
+    }
+    b.into_str_lossy()
+}
+
+/// Infallible in-place replace helper for indices already verified `< v.len()`.
+@inline
+priv fn replace_entry_at(mut v: Vec<Entry>, idx: u64, move val: Entry) -> Entry {
+    std.Vec.replace<Entry>(mut v, idx, move val) catch {
+        std.NotFound { .. } => Entry { key: "", value: .Null },
+    }
+}
+
+@inline
+priv fn replace_field_at(mut v: Vec<ResField>, idx: u64, move val: ResField) -> ResField {
+    std.Vec.replace<ResField>(mut v, idx, move val) catch {
+        std.NotFound { .. } => ResField { key: "", layers: Vec.new<Layer>() },
+    }
+}
+
+@inline
+priv fn replace_layer_at(mut v: Vec<Layer>, idx: u64, move val: Layer) -> Layer {
+    std.Vec.replace<Layer>(mut v, idx, move val) catch {
+        std.NotFound { .. } => .Expr(.Null),
+    }
+}
+
+/// Deep-merge `right` entries into `left` entries in place (preserving `left` key order).
+priv fn merge_value_objects(mut left: Vec<Entry>, move right: Vec<Entry>) {
+    for entry in move right {
+        let idx_opt: Option<u64> = entry_index(left.view_of(), entry.key)
+        match idx_opt {
+            .None => left.push(move entry),
+            .Some(idx) => {
+                let both_obj: bool = (left[idx].value is .Object(_)) && (entry.value is .Object(_))
+                if both_obj {
+                    let old_entry: Entry = replace_entry_at(
+                        mut left,
+                        idx,
+                        Entry { key: entry.key.clone(), value: .Null },
+                    )
+                    let .Object(old_map) = move old_entry.value else { return }
+                    let .Object(new_map) = move entry.value else { return }
+                    merge_value_objects(mut old_map, move new_map)
+                    let _ = replace_entry_at(
+                        mut left,
+                        idx,
+                        Entry { key: move old_entry.key, value: .Object(move old_map) },
+                    )
+                } else {
+                    let _ = replace_entry_at(mut left, idx, move entry)
+                }
+            },
+        }
+    }
+}
+
+/// Convert a primitive [[Value]] to its HOCON string-concatenation representation.
+priv fn value_push_concat_str(mut out: std.bytes.Bytes, v: Value) -> bool {
+    match v {
+        .Str(s) => {
+            out.push_str(s)
+            true
+        },
+        .Bool(true) => {
+            out.push_str("true")
+            true
+        },
+        .Bool(false) => {
+            out.push_str("false")
+            true
+        },
+        .Null => {
+            out.push_str("null")
+            true
+        },
+        .Int(n) => {
+            out.push_i64(n)
+            true
+        },
+        .Float(f) => {
+            let s: str = ""
+            std.text.push_f64_shortest(mut s, f)
+            out.push_str(s)
+            true
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast Path: Zero-substitution, zero-append direct evaluation (minimum allocs)
+// ---------------------------------------------------------------------------
+
+/// Insert a path statement directly into `entries` when the document has no substitutions or `+=`.
+priv fn fast_insert_path(
+    mut entries: Vec<Entry>,
+    path: [str],
+    pidx: u64,
+    move expr: RawExpr,
+) fails { Error } {
+    let key: str = path[pidx].clone()
+    if pidx + 1u64 < path.len() {
+        let idx_opt: Option<u64> = entry_index(entries.view_of(), key)
+        match idx_opt {
+            .None => {
+                let child_entries: Vec<Entry> = Vec.with_capacity<Entry>(4u64)
+                fast_insert_path(mut child_entries, path, pidx + 1u64, move expr)?
+                entries.push(Entry { key: move key, value: .Object(move child_entries) })
+            },
+            .Some(idx) => {
+                if entries[idx].value is .Object(_) {
+                    let old_e: Entry = replace_entry_at(
+                        mut entries,
+                        idx,
+                        Entry { key: "", value: .Null },
+                    )
+                    let .Object(child_entries) = move old_e.value else { return }
+                    fast_insert_path(mut child_entries, path, pidx + 1u64, move expr)?
+                    let _ = replace_entry_at(
+                        mut entries,
+                        idx,
+                        Entry { key: move old_e.key, value: .Object(move child_entries) },
+                    )
+                } else {
+                    let child_entries: Vec<Entry> = Vec.with_capacity<Entry>(4u64)
+                    fast_insert_path(mut child_entries, path, pidx + 1u64, move expr)?
+                    let _ = replace_entry_at(
+                        mut entries,
+                        idx,
+                        Entry { key: move key, value: .Object(move child_entries) },
+                    )
+                }
+            },
+        }
+        return
+    }
+
+    let val: Value = fast_eval_expr(move expr)?
+    let idx_opt: Option<u64> = entry_index(entries.view_of(), key)
+    match idx_opt {
+        .None => entries.push(Entry { key: move key, value: move val }),
+        .Some(idx) => {
+            if (entries[idx].value is .Object(_)) && (val is .Object(_)) {
+                let old_e: Entry = replace_entry_at(
+                    mut entries,
+                    idx,
+                    Entry { key: "", value: .Null },
+                )
+                let .Object(old_map) = move old_e.value else { return }
+                let .Object(new_map) = move val else { return }
+                merge_value_objects(mut old_map, move new_map)
+                let _ = replace_entry_at(
+                    mut entries,
+                    idx,
+                    Entry { key: move old_e.key, value: .Object(move old_map) },
+                )
+            } else {
+                let _ = replace_entry_at(
+                    mut entries,
+                    idx,
+                    Entry { key: move key, value: move val },
+                )
+            }
+        },
+    }
+}
+
+priv fn fast_eval_expr(move expr: RawExpr) -> Value fails { Error } {
+    match move expr {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Float(f) => .Float(f),
+        .Str(s) => .Str(move s),
+        .Unquoted(s) => .Str(move s),
+        .Ws(s) => .Str(move s),
+        .Array(items) => {
+            let out: Vec<Value> = Vec.with_capacity<Value>(items.len())
+            for item in move items {
+                out.push(fast_eval_expr(move item)?)
+            }
+            .Array(move out)
+        },
+        .Object(stmts) => {
+            let entries: Vec<Entry> = Vec.with_capacity<Entry>(stmts.len())
+            for st in move stmts {
+                fast_insert_path(mut entries, st.path.view_of(), 0u64, move st.expr)?
+            }
+            .Object(move entries)
+        },
+        .Concat(parts) => {
+            // In the fast path (no Subst), Concat is either all Arrays or all Objects (or error).
+            let kind: u8 = 0u8 // 0=unknown, 1=array, 2=object, 3=string
+            let arr_acc: Vec<Value> = Vec.new<Value>()
+            let obj_acc: Vec<Entry> = Vec.new<Entry>()
+            let str_acc: std.bytes.Bytes = std.bytes.Bytes.new()
+            for part in move parts {
+                if part is .Ws(w) {
+                    if kind == 3u8 {
+                        str_acc.push_str(w)
+                    }
+                    continue
+                }
+                let v: Value = fast_eval_expr(move part)?
+                match move v {
+                    .Array(xs) => {
+                        if kind == 0u8 {
+                            kind = 1u8
+                        } else if kind != 1u8 {
+                            fail Error.new(.InvalidConcat, "cannot concatenate array with non-array")
+                        }
+                        for x in move xs {
+                            arr_acc.push(move x)
+                        }
+                    },
+                    .Object(es) => {
+                        if kind == 0u8 {
+                            kind = 2u8
+                        } else if kind != 2u8 {
+                            fail Error.new(.InvalidConcat, "cannot concatenate object with non-object")
+                        }
+                        merge_value_objects(mut obj_acc, move es)
+                    },
+                    prim => {
+                        if kind == 0u8 {
+                            kind = 3u8
+                        } else if kind != 3u8 {
+                            fail Error.new(.InvalidConcat, "cannot concatenate primitive with container")
+                        }
+                        let _ = value_push_concat_str(mut str_acc, prim)
+                    },
+                }
+            }
+            if kind == 1u8 {
+                .Array(move arr_acc)
+            } else if kind == 2u8 {
+                .Object(move obj_acc)
+            } else {
+                let s: str = str_acc.into_str_lossy()
+                .Str(move s)
+            }
+        },
+        .Subst(_) => fail Error.new(.UnresolvedSubstitution, "unexpected substitution in fast path"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full Layered Tree Builder & Resolver (Substitutions, Self-Ref, `+=`, Cycles)
+// ---------------------------------------------------------------------------
+
+/// Insert a `RawStmt` into the layered `Vec<ResField>` tree.
+priv fn build_insert_path(
+    mut fields: Vec<ResField>,
+    path: [str],
+    pidx: u64,
+    op: AssignOp,
+    move expr: RawExpr,
+) {
+    let key: str = path[pidx].clone()
+    let is_last: bool = pidx + 1u64 >= path.len()
+    let idx_opt: Option<u64> = res_field_index(fields.view_of(), key)
+
+    if !is_last {
+        match idx_opt {
+            .None => {
+                let child_fields: Vec<ResField> = Vec.with_capacity<ResField>(4u64)
+                build_insert_path(mut child_fields, path, pidx + 1u64, op, move expr)
+                let ls: Vec<Layer> = Vec.with_capacity<Layer>(2u64)
+                ls.push(.Obj(move child_fields))
+                fields.push(ResField { key: move key, layers: move ls })
+            },
+            .Some(idx) => {
+                let old_f: ResField = replace_field_at(
+                    mut fields,
+                    idx,
+                    ResField { key: "", layers: Vec.new<Layer>() },
+                )
+                let n_layers: u64 = old_f.layers.len()
+                let merge_into_top: bool = n_layers > 0u64 && (old_f.layers[n_layers - 1u64] is .Obj(_))
+                if merge_into_top {
+                    let top_layer: Layer = replace_layer_at(
+                        mut old_f.layers,
+                        n_layers - 1u64,
+                        .Expr(.Null),
+                    )
+                    let .Obj(child_fields) = move top_layer else { return }
+                    build_insert_path(mut child_fields, path, pidx + 1u64, op, move expr)
+                    let _ = replace_layer_at(
+                        mut old_f.layers,
+                        n_layers - 1u64,
+                        .Obj(move child_fields),
+                    )
+                } else {
+                    let child_fields: Vec<ResField> = Vec.with_capacity<ResField>(4u64)
+                    build_insert_path(mut child_fields, path, pidx + 1u64, op, move expr)
+                    old_f.layers.push(.Obj(move child_fields))
+                }
+                let _ = replace_field_at(mut fields, idx, move old_f)
+            },
+        }
+        return
+    }
+
+    // Leaf assignment (`is_last == true`)
+    if op is .Append {
+        match idx_opt {
+            .None => {
+                let ls: Vec<Layer> = Vec.with_capacity<Layer>(2u64)
+                ls.push(.Append(move expr))
+                fields.push(ResField { key: move key, layers: move ls })
+            },
+            .Some(idx) => {
+                let old_f: ResField = replace_field_at(
+                    mut fields,
+                    idx,
+                    ResField { key: "", layers: Vec.new<Layer>() },
+                )
+                old_f.layers.push(.Append(move expr))
+                let _ = replace_field_at(mut fields, idx, move old_f)
+            },
+        }
+        return
+    }
+
+    // `AssignOp.Set`: if `expr` is a literal `.Object(stmts)`, build a `ResField` subtree and merge if top layer is `.Obj`.
+    if expr is .Object(_) {
+        let .Object(stmts) = move expr else { return }
+        match idx_opt {
+            .None => {
+                let child_fields: Vec<ResField> = build_object_fields(move stmts)
+                let ls: Vec<Layer> = Vec.with_capacity<Layer>(2u64)
+                ls.push(.Obj(move child_fields))
+                fields.push(ResField { key: move key, layers: move ls })
+            },
+            .Some(idx) => {
+                let old_f: ResField = replace_field_at(
+                    mut fields,
+                    idx,
+                    ResField { key: "", layers: Vec.new<Layer>() },
+                )
+                let n_layers: u64 = old_f.layers.len()
+                let merge_into_top: bool = n_layers > 0u64 && (old_f.layers[n_layers - 1u64] is .Obj(_))
+                if merge_into_top {
+                    let top_layer: Layer = replace_layer_at(
+                        mut old_f.layers,
+                        n_layers - 1u64,
+                        .Expr(.Null),
+                    )
+                    let .Obj(child_fields) = move top_layer else { return }
+                    for st in move stmts {
+                        build_insert_path(mut child_fields, st.path.view_of(), 0u64, st.op, move st.expr)
+                    }
+                    let _ = replace_layer_at(
+                        mut old_f.layers,
+                        n_layers - 1u64,
+                        .Obj(move child_fields),
+                    )
+                } else {
+                    let child_fields: Vec<ResField> = build_object_fields(move stmts)
+                    old_f.layers.push(.Obj(move child_fields))
+                }
+                let _ = replace_field_at(mut fields, idx, move old_f)
+            },
+        }
+        return
+    }
+
+    // Non-object expression
+    match idx_opt {
+        .None => {
+            let ls: Vec<Layer> = Vec.with_capacity<Layer>(2u64)
+            ls.push(.Expr(move expr))
+            fields.push(ResField { key: move key, layers: move ls })
+        },
+        .Some(idx) => {
+            let old_f: ResField = replace_field_at(
+                mut fields,
+                idx,
+                ResField { key: "", layers: Vec.new<Layer>() },
+            )
+            old_f.layers.push(.Expr(move expr))
+            let _ = replace_field_at(mut fields, idx, move old_f)
+        },
+    }
+}
+
+priv fn build_object_fields(move stmts: Vec<RawStmt>) -> Vec<ResField> {
+    let fields: Vec<ResField> = Vec.with_capacity<ResField>(stmts.len())
+    for st in move stmts {
+        build_insert_path(mut fields, st.path.view_of(), 0u64, st.op, move st.expr)
+    }
+    fields
+}
+
+/// Check if `(target_path)` is currently active on `st.resolving`.
+/// Returns:
+/// - `0`: not active
+/// - `1`: direct self-reference with an earlier layer (`out_layer` = previous layer index)
+/// - `2`: real cycle (indirect cycle or already-active look-behind layer)
+/// - `3`: direct self-reference at layer 0 (absent if optional `${?x}`, cycle if required `${x}`)
+priv fn check_resolving_cycle(resolving: [ActiveFrame], target: [str]) -> (u8, u64) {
+    let n: u64 = resolving.len()
+    let i: u64 = n
+    let crossed_other_subst: bool = false
+    while i > 0u64 {
+        i = i - 1u64
+        let frame_path: [str] = resolving[i].path.view_of()
+        if paths_equal(frame_path, target) {
+            if !crossed_other_subst {
+                if resolving[i].layer_idx > 0u64 {
+                    // Verify target at layer_idx - 1 is not already active on the stack.
+                    let prev_layer: u64 = resolving[i].layer_idx - 1u64
+                    let j: u64 = 0u64
+                    while j < n {
+                        if paths_equal(resolving[j].path.view_of(), target) && resolving[j].layer_idx == prev_layer {
+                            return (2u8, 0u64)
+                        }
+                        j = j + 1u64
+                    }
+                    return (1u8, prev_layer)
+                }
+                return (3u8, 0u64)
+            }
+            return (2u8, 0u64)
+        }
+        if resolving[i].via_subst {
+            crossed_other_subst = true
+        }
+    }
+    (0u8, 0u64)
+}
+
+/// Check if `expr` directly mentions a self-reference to `own_path` (at top level or inside Concat).
+priv fn expr_has_direct_self_ref(expr: RawExpr, own_path: [str]) -> bool {
+    match expr {
+        .Subst(sr) => paths_equal(sr.path.view_of(), own_path),
+        .Concat(parts) => {
+            let i: u64 = 0u64
+            while i < parts.len() {
+                if parts[i] is .Subst(sr) {
+                    if paths_equal(sr.path.view_of(), own_path) {
+                        return true
+                    }
+                }
+                i = i + 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Look up a `target` path in the root `Vec<ResField>` tree and resolve it.
+priv fn resolve_path_in_root(
+    root: [ResField],
+    env: Map<str, str>,
+    mut st: ResolverState,
+    target: [str],
+    via_subst: bool,
+    optional: bool,
+) -> ResOutcome fails { Error } {
+    if target.len() == 0u64 {
+        return .Absent
+    }
+
+    // Check cycle / self-reference look-behind first.
+    let cyc: (u8, u64) = check_resolving_cycle(st.resolving.view_of(), target)
+    if cyc.0 == 3u8 {
+        if optional {
+            return .Absent
+        }
+        let pstr: str = join_path_dots(target)
+        fail Error.new(.CyclicSubstitution, "cyclic substitution involving '$pstr'")
+    }
+    if cyc.0 == 2u8 {
+        let pstr: str = join_path_dots(target)
+        fail Error.new(.CyclicSubstitution, "cyclic substitution involving '$pstr'")
+    }
+    let forced_layer: Option<u64> = if cyc.0 == 1u8 { .Some(cyc.1) } else { .None }
+
+    // Check memoization cache only for full (non-look-behind) top-level resolution.
+    let ckey: str = encode_cache_key(target)
+    if forced_layer is .None {
+        let cached: Option<view ResOutcome> = st.cache.get_view_str(ckey)
+        if cached is .Some(cv) {
+            return cv.to_owned()
+        }
+    }
+
+    // Navigate the root tree along `target`!
+    // If an intermediate node is a non-`.Obj` layer (e.g. a substitution `a = ${b}`),
+    // we resolve the prefix first and index into the resulting `Value.Object`!
+    let res: ResOutcome = navigate_and_resolve(root, env, mut st, root, target, 0u64, forced_layer, via_subst)?
+
+    if forced_layer is .None && (res is .Present(_)) {
+        st.cache.insert(move ckey, res.clone())
+    }
+    res
+}
+
+priv fn navigate_and_resolve(
+    root: [ResField],
+    env: Map<str, str>,
+    mut st: ResolverState,
+    cur_fields: [ResField],
+    target: [str],
+    tidx: u64,
+    forced_layer: Option<u64>,
+    via_subst: bool,
+) -> ResOutcome fails { Error } {
+    let .Some(fidx) = res_field_index(cur_fields, target[tidx]) else {
+        return .Absent
+    }
+    let field: view ResField = cur_fields[fidx]
+    if field.layers.len() == 0u64 {
+        return .Absent
+    }
+
+    if tidx + 1u64 >= target.len() {
+        let layer_idx: u64 = match forced_layer {
+            .Some(li) => li,
+            .None => field.layers.len() - 1u64,
+        }
+        return resolve_field_at_layer(root, env, mut st, field, target, layer_idx, via_subst)?
+    }
+
+    // Intermediate segment: if the top layer is `.Obj(children)` AND there are no lower layers
+    // that could also contribute keys for this path, descend directly; otherwise resolve the
+    // intermediate field completely (which merges all its layers) and walk the resulting Value!
+    let top_idx: u64 = field.layers.len() - 1u64
+    if top_idx == 0u64 {
+        if field.layers[0u64] is .Obj(children) {
+            return navigate_and_resolve(root, env, mut st, children.view_of(), target, tidx + 1u64, forced_layer, via_subst)?
+        }
+    }
+
+    // Resolve intermediate prefix `target[0..tidx+1]`, then look up remaining segments in its Value.
+    let prefix_path: Vec<str> = Vec.with_capacity<str>(tidx + 1u64)
+    let i: u64 = 0u64
+    while i <= tidx {
+        prefix_path.push(target[i].clone())
+        i = i + 1u64
+    }
+    let prefix_out: ResOutcome = resolve_field_at_layer(root, env, mut st, field, prefix_path.view_of(), top_idx, via_subst)?
+    let .Present(prefix_val) = move prefix_out else {
+        return .Absent
+    }
+    let found_opt: Option<view Value> = get_path_segments_view(prefix_val, target, tidx + 1u64)
+    match found_opt {
+        .Some(v) => .Present(v.to_owned()),
+        .None => .Absent,
+    }
+}
+
+/// Try evaluating a single-layer scalar field directly without touching `st.resolving` or `st.cache`.
+@inline
+priv fn try_eval_pure_scalar_field(f: ResField) -> Option<Value> {
+    if f.layers.len() != 1u64 {
+        return .None
+    }
+    let .Expr(e) = f.layers[0u64] else { return .None }
+    match e {
+        .Null => .Some(.Null),
+        .Bool(b) => .Some(.Bool(b)),
+        .Int(n) => .Some(.Int(n)),
+        .Float(v) => .Some(.Float(v)),
+        .Str(s) => .Some(.Str(s.clone())),
+        .Unquoted(s) => .Some(.Str(s.clone())),
+        _ => .None,
+    }
+}
+
+/// Resolve a `ResField` at a specific `layer_idx` (walking down to `layer_idx - 1` for
+/// optional-absent fallbacks, object merging across layers, or `+=` appends).
+priv fn resolve_field_at_layer(
+    root: [ResField],
+    env: Map<str, str>,
+    mut st: ResolverState,
+    field: ResField,
+    field_path: [str],
+    layer_idx: u64,
+    via_subst: bool,
+) -> ResOutcome fails { Error } {
+    if layer_idx == 0u64 {
+        if try_eval_pure_scalar_field(field) is .Some(sv) {
+            return .Present(move sv)
+        }
+    }
+    let owned_path: Vec<str> = Vec.with_capacity<str>(field_path.len())
+    let pi: u64 = 0u64
+    while pi < field_path.len() {
+        owned_path.push(field_path[pi].clone())
+        pi = pi + 1u64
+    }
+    st.resolving.push(ActiveFrame {
+        path: move owned_path,
+        layer_idx: layer_idx,
+        via_subst: via_subst,
+    })
+
+    let result: ResOutcome = try {
+        resolve_layer_inner(root, env, mut st, field, field_path, layer_idx)?
+    } catch {
+        e => {
+            st.resolving.truncate(st.resolving.len() - 1u64)
+            fail e
+        },
+    }
+    st.resolving.truncate(st.resolving.len() - 1u64)
+    result
+}
+
+priv fn resolve_layer_inner(
+    root: [ResField],
+    env: Map<str, str>,
+    mut st: ResolverState,
+    field: ResField,
+    field_path: [str],
+    layer_idx: u64,
+) -> ResOutcome fails { Error } {
+    match field.layers[layer_idx] {
+        .Obj(children) => {
+            let cur_entries: Vec<Entry> = resolve_object_fields(root, env, mut st, children.view_of(), field_path, true)?
+            if layer_idx > 0u64 {
+                let prev: ResOutcome = resolve_field_at_layer(root, env, mut st, field, field_path, layer_idx - 1u64, false)?
+                if prev is .Present(prev_val) {
+                    if prev_val is .Object(prev_entries) {
+                        let merged: Vec<Entry> = prev_entries.clone()
+                        merge_value_objects(mut merged, move cur_entries)
+                        return .Present(.Object(move merged))
+                    }
+                }
+            }
+            .Present(.Object(move cur_entries))
+        },
+        .Append(elem_expr) => {
+            let elem_out: ResOutcome = eval_expr(root, env, mut st, elem_expr, field_path)?
+            let base_arr: Vec<Value> = Vec.with_capacity<Value>(4u64)
+            if layer_idx > 0u64 {
+                let prev: ResOutcome = resolve_field_at_layer(root, env, mut st, field, field_path, layer_idx - 1u64, false)?
+                match move prev {
+                    .Absent => {},
+                    .Present(.Array(xs)) => {
+                        base_arr = move xs
+                    },
+                    .Present(_) => {
+                        fail Error.new(.TypeMismatch, "cannot apply '+=' to a non-array value")
+                    },
+                }
+            }
+            match move elem_out {
+                .Present(ev) => base_arr.push(move ev),
+                .Absent => {},
+            }
+            .Present(.Array(move base_arr))
+        },
+        .Expr(raw_expr) => {
+            let cur_out: ResOutcome = eval_expr(root, env, mut st, raw_expr, field_path)?
+            match move cur_out {
+                .Absent => {
+                    if layer_idx > 0u64 {
+                        return resolve_field_at_layer(root, env, mut st, field, field_path, layer_idx - 1u64, false)?
+                    }
+                    .Absent
+                },
+                .Present(cur_val) => {
+                    // If `cur_val` is an Object and did NOT already self-reference `field_path`,
+                    // merge on top of an earlier Object layer (per Lightbend HOCON merging rules).
+                    if (cur_val is .Object(_)) && layer_idx > 0u64 && !expr_has_direct_self_ref(raw_expr, field_path) {
+                        let prev: ResOutcome = resolve_field_at_layer(root, env, mut st, field, field_path, layer_idx - 1u64, false)?
+                        if prev is .Present(.Object(prev_entries)) {
+                            let .Object(cur_entries) = move cur_val else {
+                                return .Present(.Null)
+                            }
+                            let merged: Vec<Entry> = prev_entries.clone()
+                            merge_value_objects(mut merged, move cur_entries)
+                            return .Present(.Object(move merged))
+                        }
+                    }
+                    .Present(move cur_val)
+                },
+            }
+        },
+    }
+}
+
+/// Resolve all fields in a `Vec<ResField>` into a final `Vec<Entry>`.
+priv fn resolve_object_fields(
+    root: [ResField],
+    env: Map<str, str>,
+    mut st: ResolverState,
+    fields: [ResField],
+    parent_path: [str],
+    cacheable: bool,
+) -> Vec<Entry> fails { Error } {
+    let entries: Vec<Entry> = Vec.with_capacity<Entry>(fields.len())
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let f: view ResField = fields[i]
+        if f.layers.len() == 0u64 {
+            i = i + 1u64
+            continue
+        }
+        // Fast path: pure scalar fields need neither `fpath` allocation nor cache lookup/insert.
+        if try_eval_pure_scalar_field(f) is .Some(sv) {
+            entries.push(Entry { key: f.key.clone(), value: move sv })
+            i = i + 1u64
+            continue
+        }
+        let fpath: Vec<str> = Vec.with_capacity<str>(parent_path.len() + 1u64)
+        let j: u64 = 0u64
+        while j < parent_path.len() {
+            fpath.push(parent_path[j].clone())
+            j = j + 1u64
+        }
+        fpath.push(f.key.clone())
+
+        // Use cache only for root-anchored object fields (never for objects inside arrays or concat).
+        let out: ResOutcome = if cacheable {
+            let ckey: str = encode_cache_key(fpath.view_of())
+            let cached: Option<view ResOutcome> = st.cache.get_view_str(ckey)
+            if cached is .Some(cv) {
+                cv.to_owned()
+            } else {
+                let r: ResOutcome = resolve_field_at_layer(root, env, mut st, f, fpath.view_of(), f.layers.len() - 1u64, false)?
+                if r is .Present(_) {
+                    st.cache.insert(move ckey, r.clone())
+                }
+                move r
+            }
+        } else {
+            resolve_field_at_layer(root, env, mut st, f, fpath.view_of(), f.layers.len() - 1u64, false)?
+        }
+
+        if out is .Present(val) {
+            entries.push(Entry { key: f.key.clone(), value: move val })
+        }
+        i = i + 1u64
+    }
+    entries
+}
+
+/// Resolve a `${path}` or `${?path}` substitution reference (with include-relative fallback and env fallback).
+priv fn eval_subst(
+    root: [ResField],
+    env: Map<str, str>,
+    mut st: ResolverState,
+    sr: SubstRef,
+) -> ResOutcome fails { Error } {
+    if st.subst_depth >= st.max_subst_depth {
+        let pstr: str = join_path_dots(sr.path.view_of())
+        fail Error.new(.SubstitutionDepthLimit, "maximum substitution depth exceeded at '$pstr'")
+    }
+    st.subst_depth = st.subst_depth + 1u64
+
+    let outcome: ResOutcome = try {
+        eval_subst_inner(root, env, mut st, sr)?
+    } catch {
+        e => {
+            st.subst_depth = st.subst_depth - 1u64
+            fail e
+        },
+    }
+    st.subst_depth = st.subst_depth - 1u64
+    outcome
+}
+
+priv fn eval_subst_inner(
+    root: [ResField],
+    env: Map<str, str>,
+    mut st: ResolverState,
+    sr: SubstRef,
+) -> ResOutcome fails { Error } {
+    // 1. If the substitution came from an `include` inside an object, try the relative path first.
+    if sr.include_prefix.len() > 0u64 {
+        let rel: Vec<str> = Vec.with_capacity<str>(sr.include_prefix.len() + sr.path.len())
+        let i: u64 = 0u64
+        while i < sr.include_prefix.len() {
+            rel.push(sr.include_prefix[i].clone())
+            i = i + 1u64
+        }
+        let j: u64 = 0u64
+        while j < sr.path.len() {
+            rel.push(sr.path[j].clone())
+            j = j + 1u64
+        }
+        let rel_out: ResOutcome = resolve_path_in_root(root, env, mut st, rel.view_of(), true, sr.optional)?
+        if rel_out is .Present(_) {
+            return rel_out
+        }
+    }
+
+    // 2. Look up absolute path from document root.
+    let abs_out: ResOutcome = resolve_path_in_root(root, env, mut st, sr.path.view_of(), true, sr.optional)?
+    if abs_out is .Present(_) {
+        return abs_out
+    }
+
+    // 3. Fallback to in-memory `env` map (single-segment or dot-joined key).
+    let env_key: str = join_path_dots(sr.path.view_of())
+    let env_val: Option<str> = env.get_cloned_str(env_key)
+    if env_val is .Some(ev) {
+        return .Present(.Str(move ev))
+    }
+
+    // 4. Optional `${?path}` -> `.Absent`; required `${path}` -> error!
+    if sr.optional {
+        return .Absent
+    }
+    fail Error.new(.UnresolvedSubstitution, "could not resolve substitution '$${$env_key}'")
+}
+
+/// Evaluate a `RawExpr` in the context of `root` and `cur_path`.
+priv fn eval_expr(
+    root: [ResField],
+    env: Map<str, str>,
+    mut st: ResolverState,
+    expr: RawExpr,
+    cur_path: [str],
+) -> ResOutcome fails { Error } {
+    match expr {
+        .Null => .Present(.Null),
+        .Bool(b) => .Present(.Bool(b)),
+        .Int(n) => .Present(.Int(n)),
+        .Float(f) => .Present(.Float(f)),
+        .Str(s) => .Present(.Str(s.clone())),
+        .Unquoted(s) => .Present(.Str(s.clone())),
+        .Ws(s) => .Present(.Str(s.clone())),
+        .Subst(sr) => eval_subst(root, env, mut st, sr)?,
+        .Array(items) => {
+            let out: Vec<Value> = Vec.with_capacity<Value>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                let elem_path: Vec<str> = Vec.with_capacity<str>(cur_path.len() + 1u64)
+                let j: u64 = 0u64
+                while j < cur_path.len() {
+                    elem_path.push(cur_path[j].clone())
+                    j = j + 1u64
+                }
+                let idx_tag: str = "#"
+                std.text.push_u64(mut idx_tag, i)
+                elem_path.push(move idx_tag)
+                let elem_out: ResOutcome = eval_expr(root, env, mut st, items[i], elem_path.view_of())?
+                if elem_out is .Present(v) {
+                    out.push(move v)
+                }
+                i = i + 1u64
+            }
+            .Present(.Array(move out))
+        },
+        .Object(stmts) => {
+            let sub_fields: Vec<ResField> = build_object_fields(stmts.clone())
+            let entries: Vec<Entry> = resolve_object_fields(root, env, mut st, sub_fields.view_of(), cur_path, false)?
+            .Present(.Object(move entries))
+        },
+        .Concat(parts) => eval_concat(root, env, mut st, parts.view_of(), cur_path)?,
+    }
+}
+
+/// Evaluate a same-line HOCON concatenation (strings/primitives, arrays, or objects).
+priv fn eval_concat(
+    root: [ResField],
+    env: Map<str, str>,
+    mut st: ResolverState,
+    parts: [RawExpr],
+    cur_path: [str],
+) -> ResOutcome fails { Error } {
+    // First pass: evaluate each non-whitespace part, tagging whether each slot is `.Ws` or a value.
+    let vals: Vec<Value> = Vec.with_capacity<Value>(parts.len())
+    let is_ws: Vec<bool> = Vec.with_capacity<bool>(parts.len())
+    let kind: u8 = 0u8 // 0=none, 1=array, 2=object, 3=scalar
+
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if parts[i] is .Ws(w) {
+            vals.push(.Str(w.clone()))
+            is_ws.push(true)
+            i = i + 1u64
+            continue
+        }
+        let part_out: ResOutcome = eval_expr(root, env, mut st, parts[i], cur_path)?
+        if part_out is .Present(v) {
+            if v is .Array(_) {
+                if kind == 0u8 {
+                    kind = 1u8
+                } else if kind != 1u8 {
+                    fail Error.new(.InvalidConcat, "cannot concatenate array with incompatible value")
+                }
+            } else if v is .Object(_) {
+                if kind == 0u8 {
+                    kind = 2u8
+                } else if kind != 2u8 {
+                    fail Error.new(.InvalidConcat, "cannot concatenate object with incompatible value")
+                }
+            } else {
+                if kind == 0u8 {
+                    kind = 3u8
+                } else if kind != 3u8 {
+                    fail Error.new(.InvalidConcat, "cannot concatenate scalar with array or object")
+                }
+            }
+            vals.push(move v)
+            is_ws.push(false)
+        }
+        i = i + 1u64
+    }
+
+    if kind == 0u8 {
+        return .Absent
+    }
+
+    if kind == 1u8 {
+        let arr_acc: Vec<Value> = Vec.with_capacity<Value>(8u64)
+        let j: u64 = 0u64
+        while j < vals.len() {
+            if !is_ws[j] {
+                if vals[j] is .Array(xs) {
+                    let k: u64 = 0u64
+                    while k < xs.len() {
+                        arr_acc.push(xs[k].clone())
+                        k = k + 1u64
+                    }
+                }
+            }
+            j = j + 1u64
+        }
+        return .Present(.Array(move arr_acc))
+    }
+
+    if kind == 2u8 {
+        let obj_acc: Vec<Entry> = Vec.with_capacity<Entry>(8u64)
+        let j: u64 = 0u64
+        while j < vals.len() {
+            if !is_ws[j] {
+                if vals[j] is .Object(es) {
+                    merge_value_objects(mut obj_acc, es.clone())
+                }
+            }
+            j = j + 1u64
+        }
+        return .Present(.Object(move obj_acc))
+    }
+
+    // Scalar/string concatenation: drop leading and trailing unquoted `Ws` tokens
+    // (which can end up exposed if an optional `${?missing}` vanished at an edge).
+    let lo: u64 = 0u64
+    while lo < vals.len() && is_ws[lo] {
+        lo = lo + 1u64
+    }
+    let hi: u64 = vals.len()
+    while hi > lo && is_ws[hi - 1u64] {
+        hi = hi - 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let j: u64 = lo
+    while j < hi {
+        let _ = value_push_concat_str(mut out, vals[j])
+        j = j + 1u64
+    }
+    let s: str = out.into_str_lossy()
+    .Present(.Str(move s))
+}
+
+/// Resolve a parsed [[RawDoc]] into a final [[Value]].
+priv fn resolve_doc(move doc: RawDoc, opts: ParseOptions) -> Value fails { Error } {
+    if !doc.has_subst && !doc.has_append {
+        return fast_eval_expr(move doc.expr)?
+    }
+
+    let st: ResolverState = ResolverState.new(opts.max_depth, opts.max_subst_depth)
+    let empty_path: Vec<str> = Vec.new<str>()
+    match move doc.expr {
+        .Object(stmts) => {
+            let root_fields: Vec<ResField> = build_object_fields(move stmts)
+            let entries: Vec<Entry> = resolve_object_fields(
+                root_fields.view_of(),
+                opts.env,
+                mut st,
+                root_fields.view_of(),
+                empty_path.view_of(),
+                true,
+            )?
+            .Object(move entries)
+        },
+        other => {
+            let empty_root: Vec<ResField> = Vec.new<ResField>()
+            let out: ResOutcome = eval_expr(
+                empty_root.view_of(),
+                opts.env,
+                mut st,
+                other,
+                empty_path.view_of(),
+            )?
+            match move out {
+                .Present(v) => v,
+                .Absent => .Null,
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry Points
+// ---------------------------------------------------------------------------
+
+/// Parse a HOCON UTF-8 byte slice with default options (no external includes or env fallbacks).
+pub fn parse_bytes(src: [u8]) -> Value fails { Error } {
+    let opts: ParseOptions = ParseOptions.default()
+    parse_bytes_with(src, opts)?
+}
+
+/// Parse a HOCON string with default options.
+pub fn parse(src: str) -> Value fails { Error } {
+    let bs: [u8] = src
+    parse_bytes(bs)?
+}
+
+/// Parse a HOCON UTF-8 byte slice using explicit [[ParseOptions]] (in-memory `includes` and `env`).
+pub fn parse_bytes_with(src: [u8], opts: ParseOptions) -> Value fails { Error } {
+    parse_bytes_with_resolver(src, opts) { _kind, target =>
+        opts.includes.get_cloned_str(target)
+    }?
+}
+
+/// Parse a HOCON string using explicit [[ParseOptions]].
+pub fn parse_with(src: str, opts: ParseOptions) -> Value fails { Error } {
+    let bs: [u8] = src
+    parse_bytes_with(bs, opts)?
+}
+
+/// Parse a HOCON UTF-8 byte slice using a caller-supplied sans-I/O include resolver callback.
+pub fn parse_bytes_with_resolver(
+    src: [u8],
+    opts: ParseOptions,
+    resolve_include: (IncludeKind, str) -> Option<str>,
+) -> Value fails { Error } {
+    std.bytes.validate_utf8(src) catch {
+        _ => fail Error.new(.InvalidUtf8, "input is not valid UTF-8"),
+    }
+    let sc: Scanner = new_scanner(opts.max_depth, opts.max_include_depth, 0u64)
+    let empty_pref: Vec<str> = Vec.new<str>()
+    let doc: RawDoc = parse_root_with_scanner(src, mut sc, empty_pref.view_of(), resolve_include)?
+    resolve_doc(move doc, opts)?
+}
+
+/// Parse a HOCON string using a caller-supplied sans-I/O include resolver callback.
+pub fn parse_with_resolver(
+    src: str,
+    opts: ParseOptions,
+    resolve_include: (IncludeKind, str) -> Option<str>,
+) -> Value fails { Error } {
+    let bs: [u8] = src
+    parse_bytes_with_resolver(bs, opts, resolve_include)?
+}

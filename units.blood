@@ -1,0 +1,291 @@
+/// Lightbend HOCON duration and size-in-bytes unit parsers.
+namespace hocon
+
+/// Split a trimmed string into `(number_slice_end, unit_start, unit_end, has_dot_or_exp)`.
+priv fn split_num_and_unit(bs: [u8]) -> (u64, u64, u64, u64, bool) fails { Error } {
+    let bounds: (u64, u64) = trim_hspace_bounds(bs)
+    let start: u64 = bounds.0
+    let end: u64 = bounds.1
+    if start >= end {
+        fail Error.new(.InvalidUnit, "empty unit value")
+    }
+    let i: u64 = start
+    if bs[i] == 45u8 || bs[i] == 43u8 {
+        i = i + 1u64
+    }
+    let digits_before: u64 = 0u64
+    while i < end && is_digit_byte(bs[i]) {
+        i = i + 1u64
+        digits_before = digits_before + 1u64
+    }
+    let is_float: bool = false
+    if i < end && bs[i] == 46u8 {
+        is_float = true
+        i = i + 1u64
+        let digits_after: u64 = 0u64
+        while i < end && is_digit_byte(bs[i]) {
+            i = i + 1u64
+            digits_after = digits_after + 1u64
+        }
+        if digits_before == 0u64 && digits_after == 0u64 {
+            fail Error.new(.InvalidUnit, "missing digits in numeric value")
+        }
+    } else if digits_before == 0u64 {
+        fail Error.new(.InvalidUnit, "missing leading digits in unit value")
+    }
+    // Only consume scientific notation exponent if followed by digits (or sign + digits),
+    // so byte units like "10E" or "8EB" are NOT misparsed as exponent!
+    if i < end && (bs[i] == 101u8 || bs[i] == 69u8) {
+        let j: u64 = i + 1u64
+        if j < end && (bs[j] == 43u8 || bs[j] == 45u8) {
+            j = j + 1u64
+        }
+        let exp_digits: u64 = 0u64
+        while j < end && is_digit_byte(bs[j]) {
+            j = j + 1u64
+            exp_digits = exp_digits + 1u64
+        }
+        if exp_digits > 0u64 {
+            is_float = true
+            i = j
+        }
+    }
+    let num_end: u64 = i
+    let u_start: u64 = num_end
+    while u_start < end {
+        let hl: u64 = hspace_len_at(bs, u_start)
+        if hl == 0u64 {
+            break
+        }
+        u_start = u_start + hl
+    }
+    (start, num_end, u_start, end, is_float)
+}
+
+/// Duration scale in nanoseconds per unit (exact `u64`), or `0` if unrecognized.
+priv fn duration_unit_ns(unit: str) -> u64 {
+    if unit == "ns" || unit == "nano" || unit == "nanos" || unit == "nanosecond" || unit == "nanoseconds" {
+        1u64
+    } else if unit == "us" || unit == "\u{00B5}s" || unit == "\u{03BC}s" || unit == "micro" || unit == "micros" || unit == "microsecond" || unit == "microseconds" {
+        1_000u64
+    } else if unit == "" || unit == "ms" || unit == "milli" || unit == "millis" || unit == "millisecond" || unit == "milliseconds" {
+        1_000_000u64
+    } else if unit == "s" || unit == "second" || unit == "seconds" {
+        1_000_000_000u64
+    } else if unit == "m" || unit == "minute" || unit == "minutes" {
+        60_000_000_000u64
+    } else if unit == "h" || unit == "hour" || unit == "hours" {
+        3_600_000_000_000u64
+    } else if unit == "d" || unit == "day" || unit == "days" {
+        86_400_000_000_000u64
+    } else if unit == "w" || unit == "week" || unit == "weeks" {
+        604_800_000_000_000u64
+    } else if unit == "mo" || unit == "month" || unit == "months" {
+        2_592_000_000_000_000u64
+    } else if unit == "y" || unit == "year" || unit == "years" {
+        31_536_000_000_000_000u64
+    } else {
+        0u64
+    }
+}
+
+/// Byte size multiplier per unit (exact `u64`), or `0` if unrecognized.
+priv fn size_unit_bytes(unit: str) -> u64 {
+    if unit == "" || unit == "B" || unit == "b" || unit == "byte" || unit == "bytes" {
+        1u64
+    } else if unit == "kB" || unit == "kilobyte" || unit == "kilobytes" {
+        1_000u64
+    } else if unit == "MB" || unit == "megabyte" || unit == "megabytes" {
+        1_000_000u64
+    } else if unit == "GB" || unit == "gigabyte" || unit == "gigabytes" {
+        1_000_000_000u64
+    } else if unit == "TB" || unit == "terabyte" || unit == "terabytes" {
+        1_000_000_000_000u64
+    } else if unit == "PB" || unit == "petabyte" || unit == "petabytes" {
+        1_000_000_000_000_000u64
+    } else if unit == "EB" || unit == "exabyte" || unit == "exabytes" {
+        1_000_000_000_000_000_000u64
+    } else if unit == "K" || unit == "k" || unit == "Ki" || unit == "KiB" || unit == "kibibyte" || unit == "kibibytes" {
+        1_024u64
+    } else if unit == "M" || unit == "m" || unit == "Mi" || unit == "MiB" || unit == "mebibyte" || unit == "mebibytes" {
+        1_048_576u64
+    } else if unit == "G" || unit == "g" || unit == "Gi" || unit == "GiB" || unit == "gibibyte" || unit == "gibibytes" {
+        1_073_741_824u64
+    } else if unit == "T" || unit == "t" || unit == "Ti" || unit == "TiB" || unit == "tebibyte" || unit == "tebibytes" {
+        1_099_511_627_776u64
+    } else if unit == "P" || unit == "p" || unit == "Pi" || unit == "PiB" || unit == "pebibyte" || unit == "pebibytes" {
+        1_125_899_906_842_624u64
+    } else if unit == "E" || unit == "e" || unit == "Ei" || unit == "EiB" || unit == "exbibyte" || unit == "exbibytes" {
+        1_152_921_504_606_846_976u64
+    } else {
+        0u64
+    }
+}
+
+/// Parse a Lightbend HOCON duration string (e.g. `"500ms"`, `"1.5h"`, `"250µs"`, `"10s"`) into nanoseconds.
+/// Bare numbers without a unit default to milliseconds per the HOCON specification.
+pub fn parse_duration_ns(s: str) -> u64 fails { Error } {
+    let bs: [u8] = s
+    let parts: (u64, u64, u64, u64, bool) = split_num_and_unit(bs)?
+    let num_bs: [u8] = bs[parts.0..parts.1]
+    let unit: str = std.text.from_utf8_slice(bs[parts.2..parts.3]) catch {
+        _ => fail Error.new(.InvalidUtf8, "invalid UTF-8 in duration unit"),
+    }
+    let scale: u64 = duration_unit_ns(unit)
+    if scale == 0u64 {
+        fail Error.new(.InvalidUnit, "unknown duration unit: $unit")
+    }
+    if !parts.4 {
+        let iv: i64 = std.num.parse_i64_bytes(num_bs) catch {
+            _ => fail Error.new(.InvalidUnit, "invalid integer in duration"),
+        }
+        if iv < 0i64 {
+            fail Error.new(.InvalidUnit, "negative duration is not allowed")
+        }
+        let uv: u64 = iv.to_u64()
+        let prod: u64 = uv.checked_mul(scale) catch {
+            _ => fail Error.new(.Overflow, "duration overflows u64 nanoseconds"),
+        }
+        return prod
+    }
+    let fv: f64 = std.num.parse_f64_bytes(num_bs) catch {
+        _ => fail Error.new(.InvalidUnit, "invalid float in duration"),
+    }
+    if fv < 0.0 || fv != fv {
+        fail Error.new(.InvalidUnit, "negative or NaN duration")
+    }
+    let scaled: f64 = fv * scale.to_f64()
+    if scaled >= 18446744073709551616.0 || scaled != scaled {
+        fail Error.new(.Overflow, "duration overflows u64 nanoseconds")
+    }
+    scaled.to_u64()
+}
+
+/// Parse a Lightbend HOCON duration string into milliseconds as `f64`.
+/// Bare numbers without a unit default to milliseconds.
+pub fn parse_duration_ms(s: str) -> f64 fails { Error } {
+    let bs: [u8] = s
+    let parts: (u64, u64, u64, u64, bool) = split_num_and_unit(bs)?
+    let num_bs: [u8] = bs[parts.0..parts.1]
+    let unit: str = std.text.from_utf8_slice(bs[parts.2..parts.3]) catch {
+        _ => fail Error.new(.InvalidUtf8, "invalid UTF-8 in duration unit"),
+    }
+    let scale_ns: u64 = duration_unit_ns(unit)
+    if scale_ns == 0u64 {
+        fail Error.new(.InvalidUnit, "unknown duration unit: $unit")
+    }
+    let fv: f64 = std.num.parse_f64_bytes(num_bs) catch {
+        _ => fail Error.new(.InvalidUnit, "invalid number in duration"),
+    }
+    if fv != fv {
+        fail Error.new(.InvalidUnit, "NaN duration")
+    }
+    fv * (scale_ns.to_f64() / 1_000_000.0)
+}
+
+/// Parse a Lightbend HOCON byte-size string (SI `B/kB/MB/GB/TB/PB/EB` and IEC `K/M/G/T/P/E`, `KiB/MiB/GiB/TiB/PiB/EiB`) into bytes.
+/// Bare numbers without a unit default to bytes.
+pub fn parse_size_bytes(s: str) -> u64 fails { Error } {
+    let bs: [u8] = s
+    let parts: (u64, u64, u64, u64, bool) = split_num_and_unit(bs)?
+    let num_bs: [u8] = bs[parts.0..parts.1]
+    let unit: str = std.text.from_utf8_slice(bs[parts.2..parts.3]) catch {
+        _ => fail Error.new(.InvalidUtf8, "invalid UTF-8 in size unit"),
+    }
+    let scale: u64 = size_unit_bytes(unit)
+    if scale == 0u64 {
+        fail Error.new(.InvalidUnit, "unknown size unit: $unit")
+    }
+    if !parts.4 {
+        let iv: i64 = std.num.parse_i64_bytes(num_bs) catch {
+            _ => fail Error.new(.InvalidUnit, "invalid integer in size"),
+        }
+        if iv < 0i64 {
+            fail Error.new(.InvalidUnit, "negative size is not allowed")
+        }
+        let uv: u64 = iv.to_u64()
+        let prod: u64 = uv.checked_mul(scale) catch {
+            _ => fail Error.new(.Overflow, "size overflows u64 bytes"),
+        }
+        return prod
+    }
+    let fv: f64 = std.num.parse_f64_bytes(num_bs) catch {
+        _ => fail Error.new(.InvalidUnit, "invalid float in size"),
+    }
+    if fv < 0.0 || fv != fv {
+        fail Error.new(.InvalidUnit, "negative or NaN size")
+    }
+    let scaled: f64 = fv * scale.to_f64()
+    if scaled >= 18446744073709551616.0 || scaled != scaled {
+        fail Error.new(.Overflow, "size overflows u64 bytes")
+    }
+    scaled.to_u64()
+}
+
+/// Interpret a [[Value]] as a HOCON duration in nanoseconds (bare numbers are milliseconds).
+pub fn Value.as_duration_ns(v: Value) -> Option<u64> {
+    match v {
+        .Int(n) => {
+            if n < 0i64 { return .None }
+            let ns: u64 = n.to_u64().checked_mul(1_000_000u64) catch { std.Overflow { .. } => return .None }
+            .Some(ns)
+        },
+        .Float(f) => {
+            if f < 0.0 || f != f { return .None }
+            let scaled: f64 = f * 1_000_000.0
+            if scaled >= 18446744073709551616.0 || scaled != scaled { return .None }
+            .Some(scaled.to_u64())
+        },
+        .Str(s) => {
+            let ns: u64 = parse_duration_ns(s) catch { Error { .. } => return .None }
+            .Some(ns)
+        },
+        _ => .None,
+    }
+}
+
+/// Interpret a [[Value]] as a HOCON duration in milliseconds (bare numbers are milliseconds).
+pub fn Value.as_duration_ms(v: Value) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64()),
+        .Float(f) => .Some(f),
+        .Str(s) => {
+            let ms: f64 = parse_duration_ms(s) catch { Error { .. } => return .None }
+            .Some(ms)
+        },
+        _ => .None,
+    }
+}
+
+/// Interpret a [[Value]] as a HOCON byte size (bare integers are bytes).
+pub fn Value.as_bytes(v: Value) -> Option<u64> {
+    match v {
+        .Int(n) => {
+            if n < 0i64 { return .None }
+            .Some(n.to_u64())
+        },
+        .Str(s) => {
+            let b: u64 = parse_size_bytes(s) catch { Error { .. } => return .None }
+            .Some(b)
+        },
+        _ => .None,
+    }
+}
+
+/// Path helper: look up `path` and decode as a HOCON duration in nanoseconds.
+pub fn Value.get_duration_ns(v: Value, path: str) -> Option<u64> {
+    let .Some(node) = v.get_path_view(path) else { return .None }
+    node.as_duration_ns()
+}
+
+/// Path helper: look up `path` and decode as a HOCON duration in milliseconds.
+pub fn Value.get_duration_ms(v: Value, path: str) -> Option<f64> {
+    let .Some(node) = v.get_path_view(path) else { return .None }
+    node.as_duration_ms()
+}
+
+/// Path helper: look up `path` and decode as a HOCON byte size.
+pub fn Value.get_bytes(v: Value, path: str) -> Option<u64> {
+    let .Some(node) = v.get_path_view(path) else { return .None }
+    node.as_bytes()
+}
