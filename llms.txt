@@ -27,3 +27,6 @@
 - `tables.blood` (294 LOC, 0 pub fn, 0 pub types)
 - `units.blood` (291 LOC, 3 pub fn, 0 pub types)
 - `value.blood` (357 LOC, 1 pub fn, 8 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
